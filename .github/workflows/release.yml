@@ -1,0 +1,60 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust and download dependencies
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) {
+            Move-Item -LiteralPath .cargo/config.toml -Destination (Join-Path $env:RUNNER_TEMP 'autumn-run-cargo-mirror.toml')
+            cargo +stable fetch --locked --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Test and package
+        shell: pwsh
+        run: |
+          $metadata = cargo +stable metadata --offline --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = ($metadata.packages | Where-Object name -eq 'autumn-run').version
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw "Tag must match Cargo.toml version v$version" }
+          $target = 'x86_64-pc-windows-msvc'
+          cargo +stable test --offline --locked --target $target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable build --release --offline --locked --target $target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          $asset = 'dist/autumn-run-windows-x64.exe'
+          Copy-Item -LiteralPath "target/$target/release/autumn-run.exe" -Destination $asset
+          [ordered]@{
+            version = $version
+            target = $target
+            bytes = (Get-Item -LiteralPath $asset).Length
+            sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $asset).Hash.ToLowerInvariant()
+          } | ConvertTo-Json | Set-Content -LiteralPath 'dist/update.json' -Encoding utf8NoBOM
+
+      - name: Publish the GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME dist/autumn-run-windows-x64.exe dist/update.json `
+            --repo $env:GITHUB_REPOSITORY --title "秋启 $env:GITHUB_REF_NAME" --verify-tag --generate-notes --latest

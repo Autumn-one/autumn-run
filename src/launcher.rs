@@ -1,6 +1,6 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use gpui::{
     App, Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
     ObjectFit, Render, RenderImage, SharedString, Window, WindowBounds, WindowKind, WindowOptions,
@@ -11,19 +11,35 @@ use crate::{
     desktop::{self, Desktop, Event, HEIGHT, WIDTH},
     shell,
     store::{self, AddReport, Entry, Store},
+    update::{self, PreparedUpdate},
 };
 
-const SURFACE: u32 = 0x191B21;
-const PANEL: u32 = 0x20232B;
-const HOVER: u32 = 0x2C3039;
-const LINE: u32 = 0x343842;
-const TEXT: u32 = 0xF7F3EB;
-const MUTED: u32 = 0xAEB1BA;
-const ACCENT: u32 = 0xF7BE75;
-const ACCENT_HOVER: u32 = 0xFFD397;
-const DANGER: u32 = 0xFFABA2;
+const SURFACE: u32 = 0xFCFAF6;
+const PANEL: u32 = 0xFFFFFF;
+const HOVER: u32 = 0xF6EFE5;
+const LINE: u32 = 0xDED6C9;
+const TEXT: u32 = 0x27231F;
+const MUTED: u32 = 0x655C52;
+const ACCENT: u32 = 0xF4BD7B;
+const ACCENT_HOVER: u32 = 0xF9CD95;
+const ACCENT_PRESSED: u32 = 0xE9A759;
+const ACCENT_TEXT: u32 = 0x874311;
+const ACCENT_SURFACE: u32 = 0xFAEBDC;
+const ACCENT_LINE: u32 = 0xBC8359;
+const DROP_LINE: u32 = 0xAA9782;
+const DANGER: u32 = 0xA33430;
 
 pub fn start(store: Store, cx: &mut App) -> Result<()> {
+    let mut pixels = image::load_from_memory_with_format(
+        include_bytes!("../assets/autumn-run.png"),
+        image::ImageFormat::Png,
+    )
+    .context("无法加载秋启标志")?
+    .into_rgba8();
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    let logo = Arc::new(RenderImage::new([image::Frame::new(pixels)]));
     let (events, receiver) = flume::unbounded();
     let desktop = Desktop::new(events.clone())?;
     let bounds = Bounds::centered(None, size(px(WIDTH as f32), px(HEIGHT as f32)), cx);
@@ -45,7 +61,7 @@ pub fn start(store: Store, cx: &mut App) -> Result<()> {
                 desktop::hide_popup(desktop::hwnd(window));
                 false
             });
-            cx.new(|cx| Launcher::new(store, cx))
+            cx.new(|cx| Launcher::new(store, logo, cx))
         },
     )?;
 
@@ -86,26 +102,113 @@ pub fn start(store: Store, cx: &mut App) -> Result<()> {
 
 struct Launcher {
     store: Store,
+    logo: Arc<RenderImage>,
     focus: FocusHandle,
     icons: HashMap<PathBuf, Arc<RenderImage>>,
     managing: bool,
     choosing: bool,
     dragging: bool,
     status: Option<(String, bool)>,
+    updates: UpdateState,
+}
+
+enum UpdateState {
+    Idle,
+    Checking,
+    Ready(PreparedUpdate),
+    Installing,
 }
 
 impl Launcher {
-    fn new(store: Store, cx: &mut Context<Self>) -> Self {
+    fn new(store: Store, logo: Arc<RenderImage>, cx: &mut Context<Self>) -> Self {
         Self::request_icons(store.entries(), cx);
+        cx.spawn(async move |this, cx| {
+            while this
+                .update(cx, |this, cx| this.check_updates(false, cx))
+                .is_ok()
+            {
+                cx.background_executor()
+                    .timer(Duration::from_hours(6))
+                    .await;
+            }
+        })
+        .detach();
         Self {
             store,
+            logo,
             focus: cx.focus_handle(),
             icons: HashMap::new(),
             managing: false,
             choosing: false,
             dragging: false,
             status: None,
+            updates: UpdateState::Idle,
         }
+    }
+
+    fn check_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if !matches!(self.updates, UpdateState::Idle) {
+            return;
+        }
+        self.updates = UpdateState::Checking;
+        if manual {
+            self.status = None;
+        }
+        cx.notify();
+        let check = cx.background_executor().spawn(async { update::check() });
+        cx.spawn(async move |this, cx| {
+            let result = check.await;
+            let _ = this.update(cx, |this, cx| {
+                this.updates = UpdateState::Idle;
+                match result {
+                    Ok(Some(prepared)) => {
+                        this.status = Some((format!("v{} 已下载", prepared.version()), false));
+                        this.updates = UpdateState::Ready(prepared);
+                    }
+                    Ok(None) if manual => {
+                        this.status = Some((format!("已是最新版 v{}", update::VERSION), false));
+                    }
+                    Err(error) if manual => {
+                        this.status = Some((format!("检查更新失败：{error}"), true))
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn update_clicked(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.updates, UpdateState::Idle) {
+            self.check_updates(true, cx);
+            return;
+        }
+        if !matches!(self.updates, UpdateState::Ready(_)) || self.choosing {
+            return;
+        }
+        let UpdateState::Ready(prepared) =
+            std::mem::replace(&mut self.updates, UpdateState::Installing)
+        else {
+            return;
+        };
+        cx.notify();
+        let install = cx.background_executor().spawn(async move {
+            let result = prepared.install();
+            (prepared, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (prepared, result) = install.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => cx.quit(),
+                Err(error) => {
+                    this.updates = UpdateState::Ready(prepared);
+                    this.status = Some((format!("更新失败：{error:#}"), true));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn show(&self, window: &mut Window) {
@@ -114,7 +217,7 @@ impl Launcher {
     }
 
     fn choose(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.choosing {
+        if self.choosing || matches!(self.updates, UpdateState::Installing) {
             return;
         }
         self.choosing = true;
@@ -189,10 +292,10 @@ impl Launcher {
             .justify_center()
             .size(px(40.0))
             .rounded(px(10.0))
-            .bg(rgb(0x313039))
+            .bg(rgb(ACCENT_SURFACE))
             .map(|icon| match image {
                 Some(image) => icon.child(img(image).object_fit(ObjectFit::Contain).size(px(28.0))),
-                None => icon.child(glyph("\u{ECAA}", 19.0, ACCENT)),
+                None => icon.child(glyph("\u{ECAA}", 19.0, ACCENT_TEXT)),
             });
 
         div()
@@ -230,8 +333,8 @@ impl Launcher {
             })
             .when(!self.managing, |tile| {
                 tile.cursor_pointer()
-                    .hover(|tile| tile.bg(rgb(HOVER)).border_color(rgb(0x6F604F)))
-                    .active(|tile| tile.bg(rgb(0x3D352E)))
+                    .hover(|tile| tile.bg(rgb(HOVER)).border_color(rgb(ACCENT_LINE)))
+                    .active(|tile| tile.bg(rgb(ACCENT_SURFACE)))
                     .child(glyph("\u{E8A7}", 13.0, MUTED))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let hwnd = desktop::hwnd(window);
@@ -253,6 +356,32 @@ impl Launcher {
 impl Render for Launcher {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entries = self.store.entries();
+        let update_ready = matches!(self.updates, UpdateState::Ready(_));
+        let update_label = match self.updates {
+            UpdateState::Idle => "检查更新",
+            UpdateState::Checking => "正在检查…",
+            UpdateState::Ready(_) => "重启更新",
+            UpdateState::Installing => "正在更新…",
+        };
+        let update_button = div()
+            .id("update")
+            .flex_none()
+            .px_2()
+            .py_1()
+            .rounded(px(6.0))
+            .when(update_ready, |button| {
+                button.bg(rgb(ACCENT_SURFACE)).text_color(rgb(ACCENT_TEXT))
+            })
+            .when(
+                matches!(self.updates, UpdateState::Idle | UpdateState::Ready(_)),
+                |button| {
+                    button
+                        .cursor_pointer()
+                        .hover(|button| button.bg(rgb(HOVER)))
+                        .on_click(cx.listener(Self::update_clicked))
+                },
+            )
+            .child(update_label);
         let header = div()
             .flex()
             .items_center()
@@ -263,14 +392,10 @@ impl Render for Launcher {
             .border_b_1()
             .border_color(rgb(LINE))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(41.0))
-                    .rounded(px(12.0))
-                    .bg(rgb(ACCENT))
-                    .child(glyph("\u{E945}", 23.0, 0x26201B)),
+                img(self.logo.clone())
+                    .flex_none()
+                    .object_fit(ObjectFit::Contain)
+                    .size(px(43.0)),
             )
             .child(
                 div()
@@ -303,12 +428,12 @@ impl Render for Launcher {
                     .h(px(34.0))
                     .rounded(px(8.0))
                     .bg(rgb(ACCENT))
-                    .text_color(rgb(0x26201B))
+                    .text_color(rgb(TEXT))
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .hover(|button| button.bg(rgb(ACCENT_HOVER)))
-                    .active(|button| button.bg(rgb(0xDEA363)))
-                    .child(glyph("\u{E710}", 13.0, 0x26201B))
+                    .active(|button| button.bg(rgb(ACCENT_PRESSED)))
+                    .child(glyph("\u{E710}", 13.0, TEXT))
                     .child("添加软件")
                     .on_click(cx.listener(Self::choose)),
             )
@@ -350,7 +475,7 @@ impl Render for Launcher {
                         .py_1()
                         .rounded(px(6.0))
                         .cursor_pointer()
-                        .text_color(rgb(if self.managing { ACCENT } else { MUTED }))
+                        .text_color(rgb(if self.managing { ACCENT_TEXT } else { MUTED }))
                         .hover(|button| button.bg(rgb(HOVER)))
                         .child(if self.managing { "完成" } else { "管理" })
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -442,18 +567,26 @@ impl Render for Launcher {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(rgb(if *error { DANGER } else { ACCENT }))
+                            .text_color(rgb(if *error { DANGER } else { ACCENT_TEXT }))
                             .child(message.clone()),
                         None => hint("鼠标中键", "唤出"),
                     })
-                    .child(hint(
-                        "Esc",
-                        if self.managing {
-                            "结束管理"
-                        } else {
-                            "隐藏"
-                        },
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_3()
+                            .child(update_button)
+                            .child(hint(
+                                "Esc",
+                                if self.managing {
+                                    "结束管理"
+                                } else {
+                                    "隐藏"
+                                },
+                            )),
+                    ),
             )
     }
 }
@@ -469,8 +602,8 @@ fn drop_surface(dragging: bool) -> Div {
         .rounded(px(13.0))
         .border_1()
         .border_dashed()
-        .border_color(rgb(if dragging { ACCENT } else { 0x4C4C54 }))
-        .bg(rgb(if dragging { 0x332B25 } else { PANEL }))
+        .border_color(rgb(if dragging { ACCENT_TEXT } else { DROP_LINE }))
+        .bg(rgb(if dragging { ACCENT_SURFACE } else { PANEL }))
         .child(
             div()
                 .flex()
@@ -478,10 +611,14 @@ fn drop_surface(dragging: bool) -> Div {
                 .justify_center()
                 .size(px(60.0))
                 .rounded(px(16.0))
-                .bg(rgb(0x39302A))
+                .bg(rgb(if dragging {
+                    ACCENT_HOVER
+                } else {
+                    ACCENT_SURFACE
+                }))
                 .border_1()
-                .border_color(rgb(0x594636))
-                .child(glyph("\u{E896}", 28.0, ACCENT)),
+                .border_color(rgb(ACCENT_LINE))
+                .child(glyph("\u{E896}", 28.0, ACCENT_TEXT)),
         )
         .child(
             div()

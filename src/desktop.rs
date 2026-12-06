@@ -36,6 +36,7 @@ const TRAY_EVENT: u32 = WM_APP + 1;
 const SHOW_EVENT: u32 = WM_APP + 2;
 const MENU_SHOW: usize = 1;
 const MENU_QUIT: usize = 2;
+const APP_ICON_RESOURCE: usize = 101;
 
 thread_local! {
     static HOST: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -192,7 +193,7 @@ fn tray_icon(hwnd: HWND, message: NOTIFY_ICON_MESSAGE) -> bool {
         uID: 1,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: TRAY_EVENT,
-        hIcon: unsafe { LoadIconW(null_mut(), IDI_APPLICATION) },
+        hIcon: app_icon(),
         ..Default::default()
     };
     for (slot, unit) in icon
@@ -203,6 +204,17 @@ fn tray_icon(hwnd: HWND, message: NOTIFY_ICON_MESSAGE) -> bool {
         *slot = unit;
     }
     unsafe { Shell_NotifyIconW(message, &icon) != 0 }
+}
+
+fn app_icon() -> HICON {
+    unsafe {
+        let module = GetModuleHandleW(null());
+        let icon = LoadIconW(module, APP_ICON_RESOURCE as *const u16);
+        if icon.is_null() {
+            return LoadIconW(null_mut(), IDI_APPLICATION);
+        }
+        icon
+    }
 }
 
 fn tray_menu(hwnd: HWND) {
@@ -246,7 +258,10 @@ pub fn hwnd(window: &gpui::Window) -> HWND {
 
 pub fn configure_popup(hwnd: HWND) {
     let radius = DWMWCP_ROUND;
+    let icon = app_icon();
     unsafe {
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon as LPARAM);
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as LPARAM);
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,

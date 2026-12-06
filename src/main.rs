@@ -8,6 +8,8 @@ mod launcher;
 mod shell;
 #[cfg(windows)]
 mod store;
+#[cfg(windows)]
+mod update;
 
 #[cfg(windows)]
 fn main() {
@@ -18,6 +20,9 @@ fn main() {
 
 #[cfg(windows)]
 fn run() -> anyhow::Result<()> {
+    if update::handle_restart_arguments()? {
+        return Ok(());
+    }
     let Some(_instance) = desktop::Instance::claim()? else {
         return Ok(());
     };
