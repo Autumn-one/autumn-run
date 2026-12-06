@@ -8,15 +8,16 @@ use std::{
 use anyhow::{Context as _, Result};
 use gpui::{
     App, Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, ObjectFit, Render, RenderImage, SharedString, Window, WindowBounds, WindowKind,
-    WindowOptions, div, img, prelude::*, px, rgb, size,
+    MouseButton, MouseDownEvent, ObjectFit, Render, RenderImage, SharedString, Window,
+    WindowBounds, WindowKind, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
+use windows_sys::Win32::Foundation::POINT;
 
 use crate::{
     desktop::{self, Desktop, Event, HEIGHT, WIDTH},
     running::{self, RunningWindow},
     shell, startup,
-    store::{AddReport, Entry, Store},
+    store::{AddReport, Entry, PopupAnchor, PopupPlacement, Store},
     update::{self, PreparedUpdate},
 };
 
@@ -32,6 +33,23 @@ const ACCENT_LINE: u32 = 0xBC8359;
 const DANGER: u32 = 0xA33430;
 const RUNNING: u32 = 0x3F7958;
 const GRID_COLUMNS: usize = 4;
+const ANCHOR_ROWS: [[(PopupAnchor, &str); 3]; 3] = [
+    [
+        (PopupAnchor::TopLeft, "左上"),
+        (PopupAnchor::TopCenter, "上中"),
+        (PopupAnchor::TopRight, "右上"),
+    ],
+    [
+        (PopupAnchor::MiddleLeft, "左中"),
+        (PopupAnchor::Center, "正中"),
+        (PopupAnchor::MiddleRight, "右中"),
+    ],
+    [
+        (PopupAnchor::BottomLeft, "左下"),
+        (PopupAnchor::BottomCenter, "下中"),
+        (PopupAnchor::BottomRight, "右下"),
+    ],
+];
 
 pub fn start(
     store: Store,
@@ -91,11 +109,14 @@ pub fn start(
             if handle
                 .update(cx, |launcher, window, cx| {
                     match event {
-                        Event::Show if !launcher.modal() => launcher.show(window, cx),
+                        Event::MiddleClick(cursor) if !launcher.modal() => {
+                            launcher.middle_click(cursor, window, cx);
+                        }
                         Event::FocusLost if !launcher.modal() => {
                             desktop::dismiss_unfocused(desktop::hwnd(window));
                         }
                         Event::OutsideRelease if !launcher.modal() => {
+                            launcher.finish_offset_edit(window, cx);
                             desktop::hide_popup(desktop::hwnd(window));
                         }
                         Event::Dropped(paths) if !launcher.restarting => launcher.add(paths, cx),
@@ -135,6 +156,8 @@ struct Launcher {
     store: Store,
     logo: Arc<RenderImage>,
     focus: FocusHandle,
+    offset_focus: FocusHandle,
+    offset_draft: Option<String>,
     icons: HashMap<PathBuf, Arc<RenderImage>>,
     targets: HashMap<PathBuf, PathBuf>,
     windows: Vec<RunningWindow>,
@@ -196,6 +219,8 @@ impl Launcher {
             store,
             logo,
             focus: cx.focus_handle(),
+            offset_focus: cx.focus_handle(),
+            offset_draft: None,
             icons: HashMap::new(),
             targets: HashMap::new(),
             windows: Vec::new(),
@@ -281,9 +306,15 @@ impl Launcher {
         self.choosing || self.restarting
     }
 
-    fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn middle_click(&mut self, cursor: POINT, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_offset_edit(window, cx);
+        let hwnd = desktop::hwnd(window);
+        if !self.store.reopen_at_cursor() && desktop::popup_is_visible(hwnd) {
+            desktop::hide_popup(hwnd);
+            return;
+        }
         self.refresh_running(cx);
-        desktop::show_popup(desktop::hwnd(window));
+        desktop::show_popup(hwnd, cursor, self.store.popup_placement());
         self.focus.focus(window);
     }
 
@@ -469,6 +500,89 @@ impl Launcher {
         .detach();
     }
 
+    fn toggle_reopen_at_cursor(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let enabled = !self.store.reopen_at_cursor();
+        self.status = self
+            .store
+            .set_reopen_at_cursor(enabled)
+            .err()
+            .map(|error| (format!("{error:#}"), true));
+        cx.notify();
+    }
+
+    fn set_popup_placement(&mut self, placement: PopupPlacement, cx: &mut Context<Self>) {
+        self.status = self
+            .store
+            .set_popup_placement(placement)
+            .err()
+            .map(|error| (format!("{error:#}"), true));
+        cx.notify();
+    }
+
+    fn finish_offset_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.offset_draft.take() else {
+            return;
+        };
+        if !draft.is_empty() {
+            match draft.parse() {
+                Ok(horizontal_offset) => self.set_popup_placement(
+                    PopupPlacement {
+                        horizontal_offset,
+                        ..self.store.popup_placement()
+                    },
+                    cx,
+                ),
+                Err(_) => self.status = Some(("请输入有效的整数偏移".into(), true)),
+            }
+        }
+        self.focus.focus(window);
+        cx.notify();
+    }
+
+    fn offset_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self.offset_draft.as_mut() else {
+            return;
+        };
+        let keystroke = &event.keystroke;
+        match keystroke.key.as_str() {
+            "enter" => self.finish_offset_edit(window, cx),
+            "escape" => {
+                self.offset_draft = None;
+                self.focus.focus(window);
+            }
+            "backspace" => {
+                draft.pop();
+            }
+            "delete" => draft.clear(),
+            "a" if keystroke.modifiers.control => draft.clear(),
+            "v" if keystroke.modifiers.control => {
+                if let Some(offset) = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .and_then(|text| text.trim().parse::<i32>().ok())
+                {
+                    *draft = offset.to_string();
+                }
+            }
+            _ if !keystroke.modifiers.control && !keystroke.modifiers.alt => {
+                let text = keystroke.key_char.as_deref().unwrap_or(&keystroke.key);
+                match text.as_bytes() {
+                    [b'0'..=b'9'] if draft.len() < 11 => draft.push_str(text),
+                    [b'+' | b'-'] if draft.is_empty() => draft.push_str(text),
+                    _ => return,
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     fn common_grid(&self, cx: &Context<Self>) -> Div {
         let add = app_tile("add", "添加软件".into(), None, "\u{E710}", false)
             .border_color(rgb(ACCENT_LINE))
@@ -606,6 +720,126 @@ impl Launcher {
             )
     }
 
+    fn popup_position_settings(&self, cx: &Context<Self>) -> Div {
+        let placement = self.store.popup_placement();
+        let anchor_button = |anchor, label| {
+            tab(label, label, placement.anchor == anchor).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.set_popup_placement(
+                        PopupPlacement {
+                            anchor,
+                            ..this.store.popup_placement()
+                        },
+                        cx,
+                    );
+                },
+            ))
+        };
+        let offset_text = match &self.offset_draft {
+            Some(draft) if draft.is_empty() => "输入偏移".into(),
+            Some(draft) => draft.clone(),
+            None => placement.horizontal_offset.to_string(),
+        };
+        let editing = self.offset_draft.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("窗口显示位置"),
+                    )
+                    .child(anchor_button(PopupAnchor::Cursor, "跟随鼠标")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .gap_1()
+                            .p_1()
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .bg(rgb(SURFACE))
+                            .children(ANCHOR_ROWS.map(|row| {
+                                div().flex().gap_1().children(
+                                    row.map(|(anchor, label)| anchor_button(anchor, label).px_2()),
+                                )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap_1()
+                            .child("水平偏移")
+                            .child(
+                                div()
+                                    .id("horizontal-offset")
+                                    .track_focus(&self.offset_focus)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .w(px(130.0))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(if editing { ACCENT_LINE } else { LINE }))
+                                    .cursor_text()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.offset_draft.get_or_insert_with(String::new);
+                                        this.offset_focus.focus(window);
+                                        cx.notify();
+                                    }))
+                                    .on_mouse_down_out(cx.listener(
+                                        |this, event: &MouseDownEvent, window, cx| {
+                                            if event.button == MouseButton::Left {
+                                                this.finish_offset_edit(window, cx);
+                                            }
+                                        },
+                                    ))
+                                    .on_key_down(cx.listener(Self::offset_key_down))
+                                    .child(offset_text)
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(MUTED))
+                                            .child("px"),
+                                    ),
+                            )
+                            .child(div().text_size(px(11.0)).text_color(rgb(MUTED)).child(
+                                if editing {
+                                    "回车保存，Esc 取消"
+                                } else {
+                                    "负数向左，正数向右"
+                                },
+                            )),
+                    ),
+            )
+    }
+
     fn settings(&self, cx: &Context<Self>) -> Div {
         let admin_note = if self.elevated {
             "当前使用管理员权限，切换后自动重启"
@@ -617,10 +851,13 @@ impl Launcher {
         div()
             .flex()
             .flex_col()
+            .flex_1()
+            .min_h_0()
             .gap_3()
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap_2()
                     .pb_1()
@@ -640,22 +877,42 @@ impl Launcher {
                     ),
             )
             .child(
-                switch_row(
-                    "logon",
-                    "开机启动",
-                    "登录 Windows 后在后台启动秋启",
-                    self.starts_at_logon,
-                )
-                .on_click(cx.listener(Self::toggle_logon)),
-            )
-            .child(
-                switch_row(
-                    "admin",
-                    "以管理员身份启动",
-                    admin_note,
-                    self.store.run_as_admin(),
-                )
-                .on_click(cx.listener(Self::toggle_admin)),
+                div()
+                    .id("settings-content")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_3()
+                    .overflow_y_scroll()
+                    .child(self.popup_position_settings(cx))
+                    .child(
+                        switch_row(
+                            "reopen-at-cursor",
+                            "中键重新打开",
+                            "面板已显示时按中键会重新定位，关闭后则会隐藏",
+                            self.store.reopen_at_cursor(),
+                        )
+                        .on_click(cx.listener(Self::toggle_reopen_at_cursor)),
+                    )
+                    .child(
+                        switch_row(
+                            "logon",
+                            "开机启动",
+                            "登录 Windows 后在后台启动秋启",
+                            self.starts_at_logon,
+                        )
+                        .on_click(cx.listener(Self::toggle_logon)),
+                    )
+                    .child(
+                        switch_row(
+                            "admin",
+                            "以管理员身份启动",
+                            admin_note,
+                            self.store.run_as_admin(),
+                        )
+                        .on_click(cx.listener(Self::toggle_admin)),
+                    ),
             )
     }
 }
@@ -782,7 +1039,14 @@ impl Render for Launcher {
                             .truncate()
                             .text_color(rgb(if *error { DANGER } else { ACCENT_TEXT }))
                             .child(message.clone()),
-                        None => hint("鼠标中键", "唤出"),
+                        None => hint(
+                            "鼠标中键",
+                            if self.store.reopen_at_cursor() {
+                                "重新打开"
+                            } else {
+                                "隐藏"
+                            },
+                        ),
                     })
                     .child(update_button),
             )
@@ -893,6 +1157,7 @@ fn switch_row(
     div()
         .id(id)
         .flex()
+        .flex_none()
         .items_center()
         .justify_between()
         .gap_4()

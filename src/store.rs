@@ -15,11 +15,38 @@ pub struct Entry {
     pub path: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PopupAnchor {
+    #[default]
+    Cursor,
+    TopLeft,
+    TopCenter,
+    TopRight,
+    MiddleLeft,
+    Center,
+    MiddleRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PopupPlacement {
+    pub anchor: PopupAnchor,
+    pub horizontal_offset: i32,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Configuration {
     entries: Vec<Entry>,
     #[serde(default)]
     run_as_admin: bool,
+    #[serde(default)]
+    reopen_at_cursor: bool,
+    #[serde(default)]
+    popup_placement: PopupPlacement,
 }
 
 pub struct Store {
@@ -71,6 +98,37 @@ impl Store {
         self.save(Configuration {
             entries: self.config.entries.clone(),
             run_as_admin: enabled,
+            reopen_at_cursor: self.config.reopen_at_cursor,
+            popup_placement: self.config.popup_placement,
+        })
+    }
+
+    pub fn reopen_at_cursor(&self) -> bool {
+        self.config.reopen_at_cursor
+    }
+
+    pub fn set_reopen_at_cursor(&mut self, enabled: bool) -> Result<()> {
+        self.save(Configuration {
+            entries: self.config.entries.clone(),
+            run_as_admin: self.config.run_as_admin,
+            reopen_at_cursor: enabled,
+            popup_placement: self.config.popup_placement,
+        })
+    }
+
+    pub fn popup_placement(&self) -> PopupPlacement {
+        self.config.popup_placement
+    }
+
+    pub fn set_popup_placement(&mut self, placement: PopupPlacement) -> Result<()> {
+        if self.config.popup_placement == placement {
+            return Ok(());
+        }
+        self.save(Configuration {
+            entries: self.config.entries.clone(),
+            run_as_admin: self.config.run_as_admin,
+            reopen_at_cursor: self.config.reopen_at_cursor,
+            popup_placement: placement,
         })
     }
 
@@ -123,6 +181,8 @@ impl Store {
         self.save(Configuration {
             entries,
             run_as_admin: self.config.run_as_admin,
+            reopen_at_cursor: self.config.reopen_at_cursor,
+            popup_placement: self.config.popup_placement,
         })
     }
 
@@ -176,6 +236,14 @@ mod tests {
         fs::write(&config, br#"{"entries":[]}"#)?;
         let mut store = Store::load(config.clone())?;
         assert!(!store.run_as_admin());
+        assert!(!store.reopen_at_cursor());
+        assert_eq!(store.popup_placement(), PopupPlacement::default());
+        let placement = PopupPlacement {
+            anchor: PopupAnchor::BottomRight,
+            horizontal_offset: -24,
+        };
+        store.set_popup_placement(placement)?;
+        store.set_reopen_at_cursor(true)?;
         store.set_run_as_admin(true)?;
         let report = store.add(vec![path.clone(), path.with_extension("LNK"), invalid])?;
         assert_eq!(
@@ -186,9 +254,15 @@ mod tests {
         let mut store = Store::load(config.clone())?;
         assert_eq!(store.entries()[0].name, "启动测试");
         store.remove(&path)?;
-        let store = Store::load(config)?;
+        let mut store = Store::load(config.clone())?;
         assert!(store.entries().is_empty());
         assert!(store.run_as_admin());
+        assert!(store.reopen_at_cursor());
+        store.set_reopen_at_cursor(false)?;
+        let store = Store::load(config)?;
+        assert!(!store.reopen_at_cursor());
+        assert!(store.run_as_admin());
+        assert_eq!(store.popup_placement(), placement);
         assert!(path.is_file());
         Ok(())
     }

@@ -34,14 +34,17 @@ use windows_sys::{
     w,
 };
 
-use crate::shell;
+use crate::{
+    shell,
+    store::{PopupAnchor, PopupPlacement},
+};
 
 pub const WIDTH: i32 = 544;
 pub const HEIGHT: i32 = 444;
 
 const HOST_CLASS: *const u16 = w!("AutumnRun.Host");
 const TRAY_EVENT: u32 = WM_APP + 1;
-const SHOW_EVENT: u32 = WM_APP + 2;
+const MIDDLE_CLICK_EVENT: u32 = WM_APP + 2;
 const OUTSIDE_RELEASE_EVENT: u32 = WM_APP + 3;
 const MENU_QUIT: usize = 1;
 const APP_ICON_RESOURCE: usize = 101;
@@ -56,7 +59,7 @@ thread_local! {
 }
 
 pub enum Event {
-    Show,
+    MiddleClick(POINT),
     Quit,
     FocusLost,
     OutsideRelease,
@@ -166,7 +169,13 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
     if code == HC_ACTION as i32 {
         let mouse = unsafe { &*(data as *const MSLLHOOKSTRUCT) };
         match message as u32 {
-            WM_MBUTTONDOWN => post_to_host(SHOW_EVENT),
+            WM_MBUTTONDOWN => {
+                post_to_host(
+                    MIDDLE_CLICK_EVENT,
+                    mouse.pt.x as WPARAM,
+                    mouse.pt.y as LPARAM,
+                );
+            }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_XBUTTONUP => {
                 let released = match message as u32 {
                     WM_LBUTTONUP => VK_LBUTTON,
@@ -185,7 +194,7 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
                     if unsafe {
                         GetWindowRect(popup, &mut bounds) != 0 && PtInRect(&bounds, mouse.pt) == 0
                     } {
-                        post_to_host(OUTSIDE_RELEASE_EVENT);
+                        post_to_host(OUTSIDE_RELEASE_EVENT, 0, 0);
                     }
                 }
             }
@@ -196,8 +205,8 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
     unsafe { CallNextHookEx(null_mut(), code, message, data) }
 }
 
-fn post_to_host(message: u32) {
-    unsafe { PostMessageW(HOST.get(), message, 0, 0) };
+fn post_to_host(message: u32, wparam: WPARAM, lparam: LPARAM) {
+    unsafe { PostMessageW(HOST.get(), message, wparam, lparam) };
 }
 
 fn mouse_button_held(except: Option<u16>) -> bool {
@@ -213,7 +222,10 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
-        SHOW_EVENT => send(Event::Show),
+        MIDDLE_CLICK_EVENT => send(Event::MiddleClick(POINT {
+            x: wparam as i32,
+            y: lparam as i32,
+        })),
         OUTSIDE_RELEASE_EVENT => send(Event::OutsideRelease),
         TRAY_EVENT => match lparam as u32 {
             WM_CONTEXTMENU | WM_RBUTTONUP => tray_menu(hwnd),
@@ -358,14 +370,8 @@ unsafe extern "system" fn popup_proc(
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
-pub fn show_popup(hwnd: HWND) {
+pub fn show_popup(hwnd: HWND, cursor: POINT, placement: PopupPlacement) {
     unsafe {
-        if IsWindowVisible(hwnd) != 0 {
-            SetForegroundWindow(hwnd);
-            return;
-        }
-        let mut cursor = POINT::default();
-        GetCursorPos(&mut cursor);
         let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -382,14 +388,7 @@ pub fn show_popup(hwnd: HWND) {
         let scale = |size| (size * dpi as i32 + 48) / 96;
         let width = scale(WIDTH).min(info.rcWork.right - info.rcWork.left);
         let height = scale(HEIGHT).min(info.rcWork.bottom - info.rcWork.top);
-        let gap = scale(12);
-        let x = (cursor.x + gap).clamp(info.rcWork.left, info.rcWork.right - width);
-        let y = if cursor.y + gap + height <= info.rcWork.bottom {
-            cursor.y + gap
-        } else {
-            cursor.y - gap - height
-        }
-        .clamp(info.rcWork.top, info.rcWork.bottom - height);
+        let (x, y) = popup_origin(info.rcWork, cursor, width, height, scale(12), placement);
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -399,7 +398,123 @@ pub fn show_popup(hwnd: HWND) {
             height,
             SWP_SHOWWINDOW | SWP_NOACTIVATE,
         );
+        // GPUI can apply Windows' suggested bounds during a monitor DPI change.
+        let mut bounds = RECT::default();
+        if placement.anchor != PopupAnchor::Cursor
+            && GetWindowRect(hwnd, &mut bounds) != 0
+            && (bounds.left, bounds.top, bounds.right, bounds.bottom)
+                != (x, y, x + width, y + height)
+        {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
         SetForegroundWindow(hwnd);
+    }
+}
+
+fn popup_origin(
+    work: RECT,
+    cursor: POINT,
+    width: i32,
+    height: i32,
+    gap: i32,
+    placement: PopupPlacement,
+) -> (i32, i32) {
+    let right = work.right - width;
+    let bottom = work.bottom - height;
+    let center_x = work.left + (right - work.left) / 2;
+    let center_y = work.top + (bottom - work.top) / 2;
+    let (x, y) = match placement.anchor {
+        PopupAnchor::Cursor => {
+            let y = if cursor.y + gap <= bottom {
+                cursor.y + gap
+            } else {
+                cursor.y - gap - height
+            };
+            (cursor.x + gap, y)
+        }
+        PopupAnchor::TopLeft => (work.left, work.top),
+        PopupAnchor::TopCenter => (center_x, work.top),
+        PopupAnchor::TopRight => (right, work.top),
+        PopupAnchor::MiddleLeft => (work.left, center_y),
+        PopupAnchor::Center => (center_x, center_y),
+        PopupAnchor::MiddleRight => (right, center_y),
+        PopupAnchor::BottomLeft => (work.left, bottom),
+        PopupAnchor::BottomCenter => (center_x, bottom),
+        PopupAnchor::BottomRight => (right, bottom),
+    };
+    (
+        x.saturating_add(placement.horizontal_offset)
+            .clamp(work.left, right),
+        y.clamp(work.top, bottom),
+    )
+}
+
+#[cfg(test)]
+mod popup_position_tests {
+    use super::*;
+
+    const WORK: RECT = RECT {
+        left: -1280,
+        top: 40,
+        right: 0,
+        bottom: 900,
+    };
+
+    #[test]
+    fn aligns_all_nine_window_points_to_the_work_area() {
+        let cursor = POINT { x: -300, y: 500 };
+        for (anchor, x, y) in [
+            (PopupAnchor::TopLeft, -1280, 40),
+            (PopupAnchor::TopCenter, -912, 40),
+            (PopupAnchor::TopRight, -544, 40),
+            (PopupAnchor::MiddleLeft, -1280, 248),
+            (PopupAnchor::Center, -912, 248),
+            (PopupAnchor::MiddleRight, -544, 248),
+            (PopupAnchor::BottomLeft, -1280, 456),
+            (PopupAnchor::BottomCenter, -912, 456),
+            (PopupAnchor::BottomRight, -544, 456),
+        ] {
+            let placement = PopupPlacement {
+                anchor,
+                horizontal_offset: 0,
+            };
+            assert_eq!(
+                popup_origin(WORK, cursor, WIDTH, HEIGHT, 12, placement),
+                (x, y)
+            );
+        }
+    }
+
+    #[test]
+    fn offset_moves_only_horizontally_and_stops_at_the_edges() {
+        let cursor = POINT { x: -1000, y: 800 };
+        let origin = |anchor, horizontal_offset| {
+            popup_origin(
+                WORK,
+                cursor,
+                WIDTH,
+                HEIGHT,
+                12,
+                PopupPlacement {
+                    anchor,
+                    horizontal_offset,
+                },
+            )
+        };
+        assert_eq!(origin(PopupAnchor::TopCenter, -24), (-936, 40));
+        assert_eq!(origin(PopupAnchor::TopCenter, 24), (-888, 40));
+        assert_eq!(origin(PopupAnchor::TopCenter, i32::MIN), (-1280, 40));
+        assert_eq!(origin(PopupAnchor::TopCenter, i32::MAX), (-544, 40));
+        assert_eq!(origin(PopupAnchor::Cursor, 0), (-988, 344));
+        assert_eq!(origin(PopupAnchor::Cursor, 24), (-964, 344));
     }
 }
 
