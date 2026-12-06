@@ -15,7 +15,7 @@ use windows_sys::{
     Win32::{
         Foundation::{
             CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, HWND,
-            LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
+            LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
         },
         Graphics::{Dwm::*, Gdi::*},
         System::{
@@ -147,12 +147,14 @@ impl Desktop {
         if !tray_icon(hwnd, NIM_ADD) {
             bail!("无法创建系统托盘图标");
         }
+        tracing::info!("tray icon and global middle-click hook registered");
         Ok(desktop)
     }
 }
 
 impl Drop for Desktop {
     fn drop(&mut self) {
+        tracing::debug!("unregistering tray icon and mouse hook");
         HOST.set(null_mut());
         EVENTS.replace(None);
         unsafe {
@@ -206,7 +208,10 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
 }
 
 fn post_to_host(message: u32, wparam: WPARAM, lparam: LPARAM) {
-    unsafe { PostMessageW(HOST.get(), message, wparam, lparam) };
+    let host = HOST.get();
+    if !host.is_null() && unsafe { PostMessageW(host, message, wparam, lparam) } == 0 {
+        tracing::warn!(message, error = %io::Error::last_os_error(), "failed to queue desktop message");
+    }
 }
 
 fn mouse_button_held(except: Option<u16>) -> bool {
@@ -232,7 +237,11 @@ unsafe extern "system" fn window_proc(
             _ => {}
         },
         message if message != 0 && message == TASKBAR_CREATED.get() => {
-            tray_icon(hwnd, NIM_ADD);
+            if tray_icon(hwnd, NIM_ADD) {
+                tracing::info!("restored tray icon after Explorer restart");
+            } else {
+                tracing::warn!("failed to restore tray icon after Explorer restart");
+            }
         }
         _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
@@ -241,8 +250,10 @@ unsafe extern "system" fn window_proc(
 
 fn send(event: Event) {
     EVENTS.with_borrow(|sender| {
-        if let Some(sender) = sender {
-            let _ = sender.send(event);
+        if let Some(sender) = sender
+            && sender.send(event).is_err()
+        {
+            tracing::debug!("desktop event receiver has closed");
         }
     });
 }
@@ -282,6 +293,7 @@ fn tray_menu(hwnd: HWND) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
+            tracing::warn!(error = %io::Error::last_os_error(), "failed to create tray menu");
             return;
         }
         AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("退出"));
@@ -324,19 +336,25 @@ pub fn configure_popup(hwnd: HWND, elevated: bool) -> Result<()> {
         if elevated {
             // Explorer can send legacy file drops across integrity levels.
             for message in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA] {
-                ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, null_mut());
+                if ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, null_mut()) == 0 {
+                    tracing::warn!(message, error = %io::Error::last_os_error(), "failed to enable elevated file drops");
+                }
             }
             DragAcceptFiles(hwnd, 1);
         }
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon as LPARAM);
         SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as LPARAM);
-        DwmSetWindowAttribute(
+        let result = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
             &radius as *const _ as *const c_void,
             size_of_val(&radius) as u32,
         );
+        if result < 0 {
+            tracing::debug!(hresult = %format_args!("0x{:08x}", result as u32), "window corner preference unavailable");
+        }
     }
+    tracing::debug!(elevated, "configured launcher window");
     Ok(())
 }
 
@@ -378,18 +396,32 @@ pub fn show_popup(hwnd: HWND, cursor: POINT, placement: PopupPlacement) {
             ..Default::default()
         };
         if GetMonitorInfoW(monitor, &mut info) == 0 {
+            tracing::warn!(cursor_x = cursor.x, cursor_y = cursor.y, ?placement, error = %io::Error::last_os_error(), "monitor working area unavailable; showing at the current position");
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             return;
         }
         let mut dpi = 96;
         let mut dpi_y = 96;
-        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+        let result = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+        if result < 0 {
+            dpi = 96;
+            tracing::warn!(hresult = %format_args!("0x{:08x}", result as u32), "monitor DPI unavailable; using 96 DPI");
+        }
         let scale = |size| (size * dpi as i32 + 48) / 96;
         let width = scale(WIDTH).min(info.rcWork.right - info.rcWork.left);
         let height = scale(HEIGHT).min(info.rcWork.bottom - info.rcWork.top);
         let (x, y) = popup_origin(info.rcWork, cursor, width, height, scale(12), placement);
-        SetWindowPos(
+        tracing::debug!(
+            cursor_x = cursor.x,
+            cursor_y = cursor.y,
+            work_area = ?(info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom),
+            dpi,
+            ?placement,
+            x, y, width, height,
+            "calculated popup bounds",
+        );
+        if SetWindowPos(
             hwnd,
             HWND_TOPMOST,
             x,
@@ -397,7 +429,10 @@ pub fn show_popup(hwnd: HWND, cursor: POINT, placement: PopupPlacement) {
             width,
             height,
             SWP_SHOWWINDOW | SWP_NOACTIVATE,
-        );
+        ) == 0
+        {
+            tracing::error!(error = %io::Error::last_os_error(), "Windows could not show the launcher at the calculated position");
+        }
         // GPUI can apply Windows' suggested bounds during a monitor DPI change.
         let mut bounds = RECT::default();
         if placement.anchor != PopupAnchor::Cursor
@@ -405,7 +440,8 @@ pub fn show_popup(hwnd: HWND, cursor: POINT, placement: PopupPlacement) {
             && (bounds.left, bounds.top, bounds.right, bounds.bottom)
                 != (x, y, x + width, y + height)
         {
-            SetWindowPos(
+            tracing::debug!(actual_bounds = ?(bounds.left, bounds.top, bounds.right, bounds.bottom), "reapplying anchored bounds after the native window adjusted them");
+            if SetWindowPos(
                 hwnd,
                 null_mut(),
                 x,
@@ -413,9 +449,19 @@ pub fn show_popup(hwnd: HWND, cursor: POINT, placement: PopupPlacement) {
                 width,
                 height,
                 SWP_NOACTIVATE | SWP_NOZORDER,
-            );
+            ) == 0
+            {
+                tracing::warn!(error = %io::Error::last_os_error(), "failed to reapply anchored bounds");
+            }
         }
-        SetForegroundWindow(hwnd);
+        if GetWindowRect(hwnd, &mut bounds) != 0 {
+            tracing::debug!(actual_bounds = ?(bounds.left, bounds.top, bounds.right, bounds.bottom), visible = popup_is_visible(hwnd), "popup placement finished");
+        } else {
+            tracing::warn!(error = %io::Error::last_os_error(), "could not read the final popup bounds");
+        }
+        if SetForegroundWindow(hwnd) == 0 && GetForegroundWindow() != hwnd {
+            tracing::warn!("Windows declined to make the launcher the foreground window");
+        }
     }
 }
 
@@ -453,7 +499,8 @@ fn popup_origin(
     (
         x.saturating_add(placement.horizontal_offset)
             .clamp(work.left, right),
-        y.clamp(work.top, bottom),
+        y.saturating_add(placement.vertical_offset)
+            .clamp(work.top, bottom),
     )
 }
 
@@ -484,7 +531,7 @@ mod popup_position_tests {
         ] {
             let placement = PopupPlacement {
                 anchor,
-                horizontal_offset: 0,
+                ..PopupPlacement::default()
             };
             assert_eq!(
                 popup_origin(WORK, cursor, WIDTH, HEIGHT, 12, placement),
@@ -494,9 +541,9 @@ mod popup_position_tests {
     }
 
     #[test]
-    fn offset_moves_only_horizontally_and_stops_at_the_edges() {
+    fn both_offsets_apply_independently_and_stop_at_the_edges() {
         let cursor = POINT { x: -1000, y: 800 };
-        let origin = |anchor, horizontal_offset| {
+        let origin = |anchor, horizontal_offset, vertical_offset| {
             popup_origin(
                 WORK,
                 cursor,
@@ -506,26 +553,34 @@ mod popup_position_tests {
                 PopupPlacement {
                     anchor,
                     horizontal_offset,
+                    vertical_offset,
                 },
             )
         };
-        assert_eq!(origin(PopupAnchor::TopCenter, -24), (-936, 40));
-        assert_eq!(origin(PopupAnchor::TopCenter, 24), (-888, 40));
-        assert_eq!(origin(PopupAnchor::TopCenter, i32::MIN), (-1280, 40));
-        assert_eq!(origin(PopupAnchor::TopCenter, i32::MAX), (-544, 40));
-        assert_eq!(origin(PopupAnchor::Cursor, 0), (-988, 344));
-        assert_eq!(origin(PopupAnchor::Cursor, 24), (-964, 344));
+        assert_eq!(origin(PopupAnchor::Center, -24, 30), (-936, 278));
+        assert_eq!(origin(PopupAnchor::Center, 24, -30), (-888, 218));
+        assert_eq!(
+            origin(PopupAnchor::Center, i32::MIN, i32::MAX),
+            (-1280, 456)
+        );
+        assert_eq!(origin(PopupAnchor::Center, i32::MAX, i32::MIN), (-544, 40));
+        assert_eq!(origin(PopupAnchor::Cursor, 0, 0), (-988, 344));
+        assert_eq!(origin(PopupAnchor::Cursor, 24, -10), (-964, 334));
     }
 }
 
-pub fn hide_popup(hwnd: HWND) {
-    unsafe { ShowWindow(hwnd, SW_HIDE) };
+pub fn hide_popup(hwnd: HWND, reason: &'static str) {
+    if unsafe { ShowWindow(hwnd, SW_HIDE) } != 0 {
+        tracing::debug!(reason, "popup hidden");
+    }
 }
 
 pub fn move_popup(hwnd: HWND) {
     unsafe {
         ReleaseCapture();
-        PostMessageW(hwnd, WM_SYSCOMMAND, (SC_MOVE | HTCAPTION) as WPARAM, 0);
+        if PostMessageW(hwnd, WM_SYSCOMMAND, (SC_MOVE | HTCAPTION) as WPARAM, 0) == 0 {
+            tracing::warn!(error = %io::Error::last_os_error(), "failed to start moving the popup");
+        }
     }
 }
 
@@ -535,11 +590,13 @@ pub fn popup_is_visible(hwnd: HWND) -> bool {
 
 pub fn dismiss_unfocused(hwnd: HWND) {
     if !mouse_button_held(None) && unsafe { GetForegroundWindow() != hwnd } {
-        hide_popup(hwnd);
+        hide_popup(hwnd, "focus lost");
     }
 }
 
 pub fn launch(hwnd: HWND, path: &Path) -> Result<()> {
+    let extension = crate::store::extension(path);
+    tracing::debug!(%extension, "asking Windows to open a launcher entry");
     if !path.is_file() {
         bail!("找不到文件，可能已移动或删除");
     }
@@ -562,6 +619,7 @@ pub fn launch(hwnd: HWND, path: &Path) -> Result<()> {
 }
 
 pub fn show_error(error: &anyhow::Error) {
+    tracing::error!(error = %format_args!("{error:#}"), "showing an application error dialog");
     let message = wide(OsStr::new(&format!("{error:#}")));
     unsafe {
         MessageBoxW(
@@ -578,6 +636,7 @@ pub fn wide(text: &OsStr) -> Vec<u16> {
 }
 
 pub fn wait_for_process(pid: u32) -> Result<()> {
+    tracing::debug!(parent_pid = pid, "waiting for the previous process to exit");
     let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
     if handle.is_null() {
         let error = io::Error::last_os_error();
@@ -587,7 +646,11 @@ pub fn wait_for_process(pid: u32) -> Result<()> {
         return Err(error).context("无法等待旧进程退出");
     }
     let waited = unsafe { WaitForSingleObject(handle, 30_000) };
+    let error = (waited == WAIT_FAILED).then(io::Error::last_os_error);
     unsafe { CloseHandle(handle) };
+    if let Some(error) = error {
+        return Err(error).with_context(|| format!("无法等待旧进程 {pid} 退出"));
+    }
     if waited != WAIT_OBJECT_0 {
         bail!("旧进程未在预期时间内退出");
     }

@@ -134,18 +134,30 @@ pub fn restart_request() -> Result<Option<bool>> {
         _ => bail!("无法识别重启后的启动模式"),
     };
     let pid = args.next().context("缺少旧进程编号")?;
-    wait_for_process(pid.to_str().context("旧进程编号无效")?.parse()?)?;
+    let pid = pid.to_str().context("旧进程编号无效")?.parse()?;
+    tracing::info!(
+        as_admin = mode,
+        parent_pid = pid,
+        "started in permission restart mode"
+    );
+    wait_for_process(pid)?;
     Ok(Some(mode))
 }
 
 pub fn restart(hwnd: HWND, elevated: bool, as_admin: bool) -> Result<()> {
+    tracing::info!(elevated, as_admin, "requesting launcher restart");
     let executable = env::current_exe().context("无法定位秋启程序")?;
     let mode = if as_admin { "admin" } else { "standard" };
     let pid = process::id().to_string();
     if elevated == as_admin {
-        Command::new(executable)
+        let child = Command::new(executable)
             .args([RESTART, mode, &pid])
-            .spawn()?;
+            .spawn()
+            .context("无法以当前权限重新启动秋启")?;
+        tracing::debug!(
+            child_pid = child.id(),
+            "spawned launcher at current elevation"
+        );
     } else {
         let arguments = format!("{RESTART} {mode} {pid}");
         if as_admin {
@@ -168,6 +180,7 @@ pub fn restart(hwnd: HWND, elevated: bool, as_admin: bool) -> Result<()> {
             restart_through_explorer(&executable, &arguments).context("未能以普通权限重启秋启")?;
         }
     }
+    tracing::info!(as_admin, "launcher restart request accepted");
     Ok(())
 }
 

@@ -53,7 +53,11 @@ pub fn executable_target(path: &Path) -> Option<PathBuf> {
     match store::extension(path).as_str() {
         "EXE" | "COM" => Some(path.to_owned()),
         "LNK" => {
-            let target = shortcut_target(path).ok()?;
+            let target = shortcut_target(path)
+                .inspect_err(|error| {
+                    tracing::debug!(%error, "could not resolve shortcut target");
+                })
+                .ok()?;
             matches!(store::extension(&target).as_str(), "EXE" | "COM").then_some(target)
         }
         _ => None,
@@ -77,6 +81,7 @@ fn shortcut_target(path: &Path) -> Result<PathBuf> {
 }
 
 pub fn choose_files(owner: isize) -> Result<Vec<PathBuf>> {
+    tracing::debug!("opening file chooser");
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
@@ -102,6 +107,7 @@ pub fn choose_files(owner: isize) -> Result<Vec<PathBuf>> {
             paths.push(PathBuf::from(OsString::from_wide(name.as_wide())));
             CoTaskMemFree(Some(name.0.cast()));
         }
+        tracing::debug!(files = paths.len(), "file chooser returned selected files");
         Ok(paths)
     }
 }
@@ -116,6 +122,7 @@ pub fn install_drop_target(
     unsafe { RevokeDragDrop(hwnd)? };
     if elevated {
         // The elevated window uses WM_DROPFILES for file transfers across integrity levels.
+        tracing::debug!(mode = "WM_DROPFILES", "configured file drop handling");
         return Ok(());
     }
     let target: IDropTarget = FileDropTarget {
@@ -123,7 +130,9 @@ pub fn install_drop_target(
         accepts_files: Cell::new(false),
     }
     .into();
-    unsafe { RegisterDragDrop(hwnd, &target) }
+    unsafe { RegisterDragDrop(hwnd, &target) }?;
+    tracing::debug!(mode = "OLE", "configured file drop handling");
+    Ok(())
 }
 
 #[implement(IDropTarget)]
@@ -165,13 +174,20 @@ impl IDropTarget_Impl for FileDropTarget_Impl {
     ) -> Result<()> {
         let accepts = self.accepts_files.replace(false);
         if set_drop_effect(effect, accepts) {
-            let mut medium = unsafe { data.ok()?.GetData(&file_format())? };
+            let mut medium =
+                unsafe { data.ok()?.GetData(&file_format()) }.inspect_err(|error| {
+                    tracing::warn!(%error, "could not read dropped file list from Windows");
+                })?;
             let paths = unsafe { read_drop_paths(HDROP(medium.u.hGlobal.0)) };
             unsafe { ReleaseStgMedium(&mut medium) };
             if paths.is_empty() {
+                tracing::debug!("OLE drop contained no usable file paths");
                 set_drop_effect(effect, false);
             } else {
-                let _ = self.events.send(Event::Dropped(paths));
+                tracing::debug!(files = paths.len(), "received OLE file drop");
+                if self.events.send(Event::Dropped(paths)).is_err() {
+                    tracing::debug!("file drop event receiver has closed");
+                }
             }
         }
         Ok(())
@@ -183,6 +199,7 @@ pub fn receive_drop(drop: windows_sys::Win32::UI::Shell::HDROP) -> Vec<PathBuf> 
     unsafe {
         let paths = read_drop_paths(drop);
         DragFinish(drop);
+        tracing::debug!(files = paths.len(), "received legacy Windows file drop");
         paths
     }
 }
@@ -237,9 +254,10 @@ pub fn load_entry_details(paths: Vec<PathBuf>) -> Vec<EntryDetails> {
     // GPUI uses the Windows thread pool for background work. Its threads use the MTA.
     let apartment = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if apartment.is_err() {
+        tracing::warn!(hresult = %format_args!("0x{:08x}", apartment.0 as u32), entries = paths.len(), "COM initialization failed while loading launcher icons and targets");
         return Vec::new();
     }
-    let details = paths
+    let details: Vec<_> = paths
         .into_iter()
         .map(|path| EntryDetails {
             icon: load_icon(&path),
@@ -248,6 +266,18 @@ pub fn load_entry_details(paths: Vec<PathBuf>) -> Vec<EntryDetails> {
         })
         .collect();
     unsafe { CoUninitialize() };
+    tracing::debug!(
+        entries = details.len(),
+        icons = details
+            .iter()
+            .filter(|detail| detail.icon.is_some())
+            .count(),
+        targets = details
+            .iter()
+            .filter(|detail| detail.target.is_some())
+            .count(),
+        "loaded entry details"
+    );
     details
 }
 

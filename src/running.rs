@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
+    io,
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     process,
@@ -34,13 +35,21 @@ impl RunningWindow {
     }
 
     pub fn activate(&self) -> Result<()> {
+        tracing::debug!(
+            target_pid = self.pid,
+            hwnd = self.hwnd,
+            "activating running window"
+        );
         let hwnd = self.hwnd as HWND;
         let mut pid = 0;
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut pid);
             ensure!(pid == self.pid, "该窗口已关闭");
-            if IsIconic(hwnd) != 0 {
-                ShowWindowAsync(hwnd, SW_RESTORE);
+            if IsIconic(hwnd) != 0 && ShowWindowAsync(hwnd, SW_RESTORE) == 0 {
+                tracing::debug!(
+                    target_pid = pid,
+                    "Windows declined to restore the minimized window"
+                );
             }
             ensure!(
                 SetForegroundWindow(hwnd) != 0 || GetForegroundWindow() == hwnd,
@@ -60,12 +69,15 @@ struct WindowList {
 pub fn list() -> Vec<RunningWindow> {
     let mut list = WindowList::default();
     // EnumWindows visits the frontmost windows first, so matching prefers the last used window.
-    unsafe {
+    let enumerated = unsafe {
         EnumWindows(
             Some(collect_window),
             (&mut list as *mut WindowList) as LPARAM,
         )
     };
+    if enumerated == 0 {
+        tracing::warn!(error = %io::Error::last_os_error(), "Windows could not enumerate running windows");
+    }
     list.windows
 }
 

@@ -9,7 +9,8 @@ use anyhow::{Context as _, Result};
 use gpui::{
     App, Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, ObjectFit, Render, RenderImage, SharedString, Window,
-    WindowBounds, WindowKind, WindowOptions, div, img, prelude::*, px, rgb, size,
+    WindowBounds, WindowKind, WindowOptions, anchored, deferred, div, img, point, prelude::*, px,
+    rgb, size,
 };
 use windows_sys::Win32::Foundation::POINT;
 
@@ -33,23 +34,24 @@ const ACCENT_LINE: u32 = 0xBC8359;
 const DANGER: u32 = 0xA33430;
 const RUNNING: u32 = 0x3F7958;
 const GRID_COLUMNS: usize = 4;
-const ANCHOR_ROWS: [[(PopupAnchor, &str); 3]; 3] = [
-    [
-        (PopupAnchor::TopLeft, "左上"),
-        (PopupAnchor::TopCenter, "上中"),
-        (PopupAnchor::TopRight, "右上"),
-    ],
-    [
-        (PopupAnchor::MiddleLeft, "左中"),
-        (PopupAnchor::Center, "正中"),
-        (PopupAnchor::MiddleRight, "右中"),
-    ],
-    [
-        (PopupAnchor::BottomLeft, "左下"),
-        (PopupAnchor::BottomCenter, "下中"),
-        (PopupAnchor::BottomRight, "右下"),
-    ],
+const ANCHORS: [(PopupAnchor, &str); 10] = [
+    (PopupAnchor::Cursor, "跟随鼠标"),
+    (PopupAnchor::TopLeft, "左上"),
+    (PopupAnchor::TopCenter, "上中"),
+    (PopupAnchor::TopRight, "右上"),
+    (PopupAnchor::MiddleLeft, "左中"),
+    (PopupAnchor::Center, "正中"),
+    (PopupAnchor::MiddleRight, "右中"),
+    (PopupAnchor::BottomLeft, "左下"),
+    (PopupAnchor::BottomCenter, "下中"),
+    (PopupAnchor::BottomRight, "右下"),
 ];
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OffsetAxis {
+    X,
+    Y,
+}
 
 pub fn start(
     store: Store,
@@ -57,6 +59,11 @@ pub fn start(
     startup_error: Option<String>,
     cx: &mut App,
 ) -> Result<()> {
+    tracing::debug!(
+        elevated,
+        entries = store.entries().len(),
+        "initializing launcher UI"
+    );
     let mut pixels = image::load_from_memory_with_format(
         include_bytes!("../assets/autumn-run.png"),
         image::ImageFormat::Png,
@@ -70,32 +77,34 @@ pub fn start(
     let (events, receiver) = flume::unbounded();
     let desktop = Desktop::new(events.clone())?;
     let bounds = Bounds::centered(None, size(px(WIDTH as f32), px(HEIGHT as f32)), cx);
-    let handle = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: None,
-            kind: WindowKind::PopUp,
-            show: false,
-            focus: false,
-            is_movable: true,
-            is_resizable: false,
-            is_minimizable: false,
-            ..Default::default()
-        },
-        |window, cx| {
-            window.set_window_title("秋启");
-            window.on_window_should_close(cx, |window, _| {
-                desktop::hide_popup(desktop::hwnd(window));
-                false
-            });
-            cx.new(|cx| Launcher::new(store, logo, elevated, startup_error, cx))
-        },
-    )?;
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                kind: WindowKind::PopUp,
+                show: false,
+                focus: false,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            |window, cx| {
+                window.set_window_title("秋启");
+                window.on_window_should_close(cx, |window, _| {
+                    desktop::hide_popup(desktop::hwnd(window), "window close requested");
+                    false
+                });
+                cx.new(|cx| Launcher::new(store, logo, elevated, startup_error, cx))
+            },
+        )
+        .context("无法创建秋启面板")?;
 
     handle.update(cx, |_, window, _| {
         let hwnd = desktop::hwnd(window);
         desktop::configure_popup(hwnd, elevated)?;
-        shell::install_drop_target(hwnd, events, elevated)?;
+        shell::install_drop_target(hwnd, events, elevated).context("无法初始化文件拖放")?;
         Ok::<_, anyhow::Error>(())
     })??;
 
@@ -103,6 +112,7 @@ pub fn start(
         let _desktop = desktop;
         while let Ok(event) = receiver.recv_async().await {
             if matches!(event, Event::Quit) {
+                tracing::info!("quit requested from the tray");
                 let _ = cx.update(|cx| cx.quit());
                 break;
             }
@@ -113,13 +123,18 @@ pub fn start(
                             launcher.middle_click(cursor, window, cx);
                         }
                         Event::FocusLost if !launcher.modal() => {
+                            launcher.anchor_menu = None;
                             desktop::dismiss_unfocused(desktop::hwnd(window));
                         }
                         Event::OutsideRelease if !launcher.modal() => {
+                            launcher.anchor_menu = None;
                             launcher.finish_offset_edit(window, cx);
-                            desktop::hide_popup(desktop::hwnd(window));
+                            desktop::hide_popup(desktop::hwnd(window), "outside mouse release");
                         }
                         Event::Dropped(paths) if !launcher.restarting => launcher.add(paths, cx),
+                        Event::MiddleClick(_) => {
+                            tracing::debug!("ignored middle click during a modal operation")
+                        }
                         _ => {}
                     }
                     cx.notify();
@@ -149,6 +164,7 @@ pub fn start(
         }
     })
     .detach();
+    tracing::info!("launcher is ready in the system tray");
     Ok(())
 }
 
@@ -156,8 +172,10 @@ struct Launcher {
     store: Store,
     logo: Arc<RenderImage>,
     focus: FocusHandle,
-    offset_focus: FocusHandle,
-    offset_draft: Option<String>,
+    anchor_focus: FocusHandle,
+    anchor_menu: Option<usize>,
+    offset_focus: [FocusHandle; 2],
+    offset_draft: Option<(OffsetAxis, String)>,
     icons: HashMap<PathBuf, Arc<RenderImage>>,
     targets: HashMap<PathBuf, PathBuf>,
     windows: Vec<RunningWindow>,
@@ -200,6 +218,7 @@ impl Launcher {
         let starts_at_logon = match startup::starts_at_logon() {
             Ok(enabled) => enabled,
             Err(error) => {
+                tracing::warn!(error = %format_args!("{error:#}"), "failed to read startup registration");
                 status.get_or_insert_with(|| (format!("{error:#}"), true));
                 false
             }
@@ -219,7 +238,9 @@ impl Launcher {
             store,
             logo,
             focus: cx.focus_handle(),
-            offset_focus: cx.focus_handle(),
+            anchor_focus: cx.focus_handle(),
+            anchor_menu: None,
+            offset_focus: [cx.focus_handle(), cx.focus_handle()],
             offset_draft: None,
             icons: HashMap::new(),
             targets: HashMap::new(),
@@ -245,6 +266,7 @@ impl Launcher {
         if manual {
             self.status = None;
         }
+        tracing::debug!(manual, "update check requested");
         cx.notify();
         let check = cx.background_executor().spawn(async { update::check() });
         cx.spawn(async move |this, cx| {
@@ -259,8 +281,11 @@ impl Launcher {
                     Ok(None) if manual => {
                         this.status = Some((format!("已是最新版 v{}", update::VERSION), false));
                     }
-                    Err(error) if manual => {
-                        this.status = Some((format!("检查更新失败：{error}"), true))
+                    Err(error) => {
+                        tracing::warn!(manual, error = %format_args!("{error:#}"), "update check failed");
+                        if manual {
+                            this.status = Some((format!("检查更新失败：{error}"), true));
+                        }
                     }
                     _ => {}
                 }
@@ -293,6 +318,7 @@ impl Launcher {
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => cx.quit(),
                 Err(error) => {
+                    tracing::error!(version = %prepared.version(), error = %format_args!("{error:#}"), "failed to prepare update installation");
                     this.updates = UpdateState::Ready(prepared);
                     this.status = Some((format!("更新失败：{error:#}"), true));
                     cx.notify();
@@ -307,10 +333,11 @@ impl Launcher {
     }
 
     fn middle_click(&mut self, cursor: POINT, window: &mut Window, cx: &mut Context<Self>) {
+        self.anchor_menu = None;
         self.finish_offset_edit(window, cx);
         let hwnd = desktop::hwnd(window);
         if !self.store.reopen_at_cursor() && desktop::popup_is_visible(hwnd) {
-            desktop::hide_popup(hwnd);
+            desktop::hide_popup(hwnd, "middle click toggled visibility");
             return;
         }
         self.refresh_running(cx);
@@ -330,8 +357,9 @@ impl Launcher {
                 this.choosing = false;
                 match selected {
                     Ok(paths) if !paths.is_empty() => this.add(paths, cx),
-                    Ok(_) => {}
+                    Ok(_) => tracing::debug!("file chooser dismissed without a selection"),
                     Err(error) => {
+                        tracing::warn!(error = %error, "file chooser failed");
                         this.status = Some((format!("无法打开文件选择器：{error}"), true))
                     }
                 }
@@ -396,6 +424,14 @@ impl Launcher {
         if self.windows == windows {
             return;
         }
+        tracing::debug!(
+            windows = windows.len(),
+            identified = windows
+                .iter()
+                .filter(|window| window.executable.is_some())
+                .count(),
+            "running window list changed"
+        );
         self.windows = windows;
         self.running_icons.retain(|path, _| {
             self.windows
@@ -454,9 +490,12 @@ impl Launcher {
         match result {
             Ok(()) => {
                 self.status = None;
-                desktop::hide_popup(desktop::hwnd(window));
+                desktop::hide_popup(desktop::hwnd(window), "entry launched or activated");
             }
-            Err(error) => self.status = Some((format!("{error:#}"), true)),
+            Err(error) => {
+                tracing::warn!(error = %format_args!("{error:#}"), "could not launch or activate an entry");
+                self.status = Some((format!("{error:#}"), true));
+            }
         }
         cx.notify();
     }
@@ -468,10 +507,14 @@ impl Launcher {
         let enabled = !self.starts_at_logon;
         match startup::set_starts_at_logon(enabled) {
             Ok(()) => {
+                tracing::info!(enabled, "Windows startup registration changed");
                 self.starts_at_logon = enabled;
                 self.status = None;
             }
-            Err(error) => self.status = Some((format!("{error:#}"), true)),
+            Err(error) => {
+                tracing::error!(enabled, error = %format_args!("{error:#}"), "failed to change Windows startup registration");
+                self.status = Some((format!("{error:#}"), true));
+            }
         }
         cx.notify();
     }
@@ -491,6 +534,7 @@ impl Launcher {
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => cx.quit(),
                 Err(error) => {
+                    tracing::warn!(as_admin, error = %format_args!("{error:#}"), "launcher restart failed");
                     this.restarting = false;
                     this.status = Some((format!("{error:#}"), true));
                     cx.notify();
@@ -520,18 +564,19 @@ impl Launcher {
     }
 
     fn finish_offset_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(draft) = self.offset_draft.take() else {
+        let Some((axis, draft)) = self.offset_draft.take() else {
             return;
         };
         if !draft.is_empty() {
             match draft.parse() {
-                Ok(horizontal_offset) => self.set_popup_placement(
-                    PopupPlacement {
-                        horizontal_offset,
-                        ..self.store.popup_placement()
-                    },
-                    cx,
-                ),
+                Ok(offset) => {
+                    let mut placement = self.store.popup_placement();
+                    match axis {
+                        OffsetAxis::X => placement.horizontal_offset = offset,
+                        OffsetAxis::Y => placement.vertical_offset = offset,
+                    }
+                    self.set_popup_placement(placement, cx);
+                }
                 Err(_) => self.status = Some(("请输入有效的整数偏移".into(), true)),
             }
         }
@@ -545,7 +590,7 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(draft) = self.offset_draft.as_mut() else {
+        let Some((_, draft)) = self.offset_draft.as_mut() else {
             return;
         };
         let keystroke = &event.keystroke;
@@ -720,27 +765,178 @@ impl Launcher {
             )
     }
 
-    fn popup_position_settings(&self, cx: &Context<Self>) -> Div {
+    fn select_anchor(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.anchor_menu = None;
+        self.set_popup_placement(
+            PopupPlacement {
+                anchor: ANCHORS[index].0,
+                ..self.store.popup_placement()
+            },
+            cx,
+        );
+    }
+
+    fn anchor_dropdown(&self, cx: &Context<Self>) -> Div {
+        let anchor = self.store.popup_placement().anchor;
+        let selected = ANCHORS
+            .iter()
+            .position(|(choice, _)| *choice == anchor)
+            .unwrap_or(0);
+        let open = self.anchor_menu.is_some();
+        let menu = self.anchor_menu.map(|highlighted| {
+            deferred(
+                anchored()
+                    .offset(point(px(0.0), px(30.0)))
+                    .snap_to_window_with_margin(px(6.0))
+                    .child(
+                        div()
+                            .id("anchor-options")
+                            .occlude()
+                            .flex()
+                            .flex_col()
+                            .w(px(164.0))
+                            .max_h(px(250.0))
+                            .overflow_y_scroll()
+                            .p_1()
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .bg(rgb(PANEL))
+                            .shadow_md()
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.anchor_menu = None;
+                                cx.notify();
+                            }))
+                            .children(ANCHORS.iter().enumerate().map(|(index, (_, label))| {
+                                div()
+                                    .id(*label)
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .h(px(24.0))
+                                    .px_2()
+                                    .rounded(px(4.0))
+                                    .text_color(rgb(if index == selected {
+                                        ACCENT_TEXT
+                                    } else {
+                                        TEXT
+                                    }))
+                                    .when(index == highlighted, |item| item.bg(rgb(ACCENT_SURFACE)))
+                                    .cursor_pointer()
+                                    .hover(|item| item.bg(rgb(HOVER)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_anchor(index, cx)
+                                    }))
+                                    .child(*label)
+                            })),
+                    ),
+            )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .w(px(164.0))
+            .child(
+                div()
+                    .id("anchor-select")
+                    .track_focus(&self.anchor_focus)
+                    .tab_index(0)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(30.0))
+                    .px_2()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(if open { ACCENT_LINE } else { LINE }))
+                    .cursor_pointer()
+                    .hover(|button| button.bg(rgb(HOVER)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.anchor_focus.focus(window);
+                            this.anchor_menu = (!open).then_some(selected);
+                            cx.notify();
+                        }),
+                    )
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        match event.keystroke.key.as_str() {
+                            "escape" if this.anchor_menu.is_some() => this.anchor_menu = None,
+                            "enter" | "space" => match this.anchor_menu {
+                                Some(index) => this.select_anchor(index, cx),
+                                None => this.anchor_menu = Some(selected),
+                            },
+                            "up" => {
+                                let index = this.anchor_menu.unwrap_or(selected);
+                                this.anchor_menu = Some(index.saturating_sub(1));
+                            }
+                            "down" => {
+                                let index = this.anchor_menu.unwrap_or(selected);
+                                this.anchor_menu = Some((index + 1).min(ANCHORS.len() - 1));
+                            }
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(ANCHORS[selected].1)
+                    .child(glyph("\u{E70D}", 10.0, MUTED)),
+            )
+            .children(menu)
+    }
+
+    fn offset_field(&self, axis: OffsetAxis, cx: &Context<Self>) -> Div {
         let placement = self.store.popup_placement();
-        let anchor_button = |anchor, label| {
-            tab(label, label, placement.anchor == anchor).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.set_popup_placement(
-                        PopupPlacement {
-                            anchor,
-                            ..this.store.popup_placement()
+        let (id, label, value) = match axis {
+            OffsetAxis::X => ("offset-x", "X 偏移", placement.horizontal_offset),
+            OffsetAxis::Y => ("offset-y", "Y 偏移", placement.vertical_offset),
+        };
+        let draft = self
+            .offset_draft
+            .as_ref()
+            .filter(|(current, _)| *current == axis);
+        let text = match draft {
+            Some((_, draft)) if draft.is_empty() => "输入偏移".into(),
+            Some((_, draft)) => draft.clone(),
+            None => value.to_string(),
+        };
+        div().flex().flex_col().gap_1().child(label).child(
+            div()
+                .id(id)
+                .track_focus(&self.offset_focus[axis as usize])
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .w(px(132.0))
+                .px_2()
+                .py_1()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(if draft.is_some() { ACCENT_LINE } else { LINE }))
+                .cursor_text()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.offset_draft
+                        .get_or_insert_with(|| (axis, String::new()));
+                    this.offset_focus[axis as usize].focus(window);
+                    cx.notify();
+                }))
+                .when(draft.is_some(), |field| {
+                    field.on_mouse_down_out(cx.listener(
+                        |this, event: &MouseDownEvent, window, cx| {
+                            if event.button == MouseButton::Left {
+                                this.finish_offset_edit(window, cx);
+                            }
                         },
-                        cx,
-                    );
-                },
-            ))
-        };
-        let offset_text = match &self.offset_draft {
-            Some(draft) if draft.is_empty() => "输入偏移".into(),
-            Some(draft) => draft.clone(),
-            None => placement.horizontal_offset.to_string(),
-        };
-        let editing = self.offset_draft.is_some();
+                    ))
+                })
+                .on_key_down(cx.listener(Self::offset_key_down))
+                .child(text)
+                .child(div().text_size(px(11.0)).text_color(rgb(MUTED)).child("px")),
+        )
+    }
+
+    fn popup_position_settings(&self, cx: &Context<Self>) -> Div {
         div()
             .flex()
             .flex_col()
@@ -762,82 +958,22 @@ impl Launcher {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("窗口显示位置"),
                     )
-                    .child(anchor_button(PopupAnchor::Cursor, "跟随鼠标")),
+                    .child(self.anchor_dropdown(cx)),
             )
             .child(
                 div()
                     .flex()
-                    .items_start()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_none()
-                            .gap_1()
-                            .p_1()
-                            .rounded(px(7.0))
-                            .border_1()
-                            .border_color(rgb(LINE))
-                            .bg(rgb(SURFACE))
-                            .children(ANCHOR_ROWS.map(|row| {
-                                div().flex().gap_1().children(
-                                    row.map(|(anchor, label)| anchor_button(anchor, label).px_2()),
-                                )
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .gap_1()
-                            .child("水平偏移")
-                            .child(
-                                div()
-                                    .id("horizontal-offset")
-                                    .track_focus(&self.offset_focus)
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .w(px(130.0))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(6.0))
-                                    .border_1()
-                                    .border_color(rgb(if editing { ACCENT_LINE } else { LINE }))
-                                    .cursor_text()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.offset_draft.get_or_insert_with(String::new);
-                                        this.offset_focus.focus(window);
-                                        cx.notify();
-                                    }))
-                                    .on_mouse_down_out(cx.listener(
-                                        |this, event: &MouseDownEvent, window, cx| {
-                                            if event.button == MouseButton::Left {
-                                                this.finish_offset_edit(window, cx);
-                                            }
-                                        },
-                                    ))
-                                    .on_key_down(cx.listener(Self::offset_key_down))
-                                    .child(offset_text)
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(MUTED))
-                                            .child("px"),
-                                    ),
-                            )
-                            .child(div().text_size(px(11.0)).text_color(rgb(MUTED)).child(
-                                if editing {
-                                    "回车保存，Esc 取消"
-                                } else {
-                                    "负数向左，正数向右"
-                                },
-                            )),
-                    ),
+                    .gap_3()
+                    .child(self.offset_field(OffsetAxis::X, cx))
+                    .child(self.offset_field(OffsetAxis::Y, cx)),
             )
+            .child(div().text_size(px(11.0)).text_color(rgb(MUTED)).child(
+                if self.offset_draft.is_some() {
+                    "回车保存，Esc 取消"
+                } else {
+                    "X 正值向右，Y 正值向下"
+                },
+            ))
     }
 
     fn settings(&self, cx: &Context<Self>) -> Div {
@@ -947,14 +1083,16 @@ impl Render for Launcher {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && !this.modal() {
-                    if this.page == Page::Settings {
+                    if this.anchor_menu.take().is_some() {
+                        cx.notify();
+                    } else if this.page == Page::Settings {
                         this.page = this.previous_tab;
                         cx.notify();
                     } else if this.managing {
                         this.managing = false;
                         cx.notify();
                     } else {
-                        desktop::hide_popup(desktop::hwnd(window));
+                        desktop::hide_popup(desktop::hwnd(window), "Escape key");
                     }
                     cx.stop_propagation();
                 }
@@ -1000,9 +1138,13 @@ impl Render for Launcher {
                         )),
                     )
                     .child(
-                        square_button("hide", "\u{E711}", MUTED).on_click(|_, window, _| {
-                            desktop::hide_popup(desktop::hwnd(window));
-                        }),
+                        square_button("hide", "\u{E711}", MUTED).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.anchor_menu = None;
+                                this.finish_offset_edit(window, cx);
+                                desktop::hide_popup(desktop::hwnd(window), "hide button");
+                            },
+                        )),
                     ),
             )
             .child(

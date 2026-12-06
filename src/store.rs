@@ -9,6 +9,11 @@ use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 
+pub fn data_dir() -> Result<PathBuf> {
+    let local_data = env::var_os("LOCALAPPDATA").context("无法定位 Windows 本地应用数据目录")?;
+    Ok(PathBuf::from(local_data).join("AutumnRun"))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub name: String,
@@ -36,6 +41,7 @@ pub enum PopupAnchor {
 pub struct PopupPlacement {
     pub anchor: PopupAnchor,
     pub horizontal_offset: i32,
+    pub vertical_offset: i32,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -64,22 +70,20 @@ pub struct AddReport {
 
 impl Store {
     pub fn open() -> Result<Self> {
-        let local_data =
-            env::var_os("LOCALAPPDATA").context("无法定位 Windows 本地应用数据目录")?;
-        Self::load(
-            PathBuf::from(local_data)
-                .join("AutumnRun")
-                .join("apps.json"),
-        )
+        Self::load(data_dir()?.join("apps.json"))
     }
 
     fn load(file: PathBuf) -> Result<Self> {
         let config = match fs::File::open(&file) {
             Ok(input) => serde_json::from_reader(BufReader::new(input))
                 .with_context(|| format!("无法读取启动列表：{}", file.display()))?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Configuration::default(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                tracing::debug!(file = %file.display(), "no saved configuration; using defaults");
+                Configuration::default()
+            }
             Err(error) => return Err(error).context(format!("无法打开 {}", file.display())),
         };
+        tracing::info!(file = %file.display(), entries = config.entries.len(), config.run_as_admin, config.reopen_at_cursor, placement = ?config.popup_placement, "configuration loaded");
         Ok(Self { file, config })
     }
 
@@ -95,12 +99,15 @@ impl Store {
         if self.config.run_as_admin == enabled {
             return Ok(());
         }
-        self.save(Configuration {
-            entries: self.config.entries.clone(),
-            run_as_admin: enabled,
-            reopen_at_cursor: self.config.reopen_at_cursor,
-            popup_placement: self.config.popup_placement,
-        })
+        self.save(
+            "set_admin_mode",
+            Configuration {
+                entries: self.config.entries.clone(),
+                run_as_admin: enabled,
+                reopen_at_cursor: self.config.reopen_at_cursor,
+                popup_placement: self.config.popup_placement,
+            },
+        )
     }
 
     pub fn reopen_at_cursor(&self) -> bool {
@@ -108,12 +115,15 @@ impl Store {
     }
 
     pub fn set_reopen_at_cursor(&mut self, enabled: bool) -> Result<()> {
-        self.save(Configuration {
-            entries: self.config.entries.clone(),
-            run_as_admin: self.config.run_as_admin,
-            reopen_at_cursor: enabled,
-            popup_placement: self.config.popup_placement,
-        })
+        self.save(
+            "set_middle_click_behavior",
+            Configuration {
+                entries: self.config.entries.clone(),
+                run_as_admin: self.config.run_as_admin,
+                reopen_at_cursor: enabled,
+                popup_placement: self.config.popup_placement,
+            },
+        )
     }
 
     pub fn popup_placement(&self) -> PopupPlacement {
@@ -124,12 +134,15 @@ impl Store {
         if self.config.popup_placement == placement {
             return Ok(());
         }
-        self.save(Configuration {
-            entries: self.config.entries.clone(),
-            run_as_admin: self.config.run_as_admin,
-            reopen_at_cursor: self.config.reopen_at_cursor,
-            popup_placement: placement,
-        })
+        self.save(
+            "set_popup_placement",
+            Configuration {
+                entries: self.config.entries.clone(),
+                run_as_admin: self.config.run_as_admin,
+                reopen_at_cursor: self.config.reopen_at_cursor,
+                popup_placement: placement,
+            },
+        )
     }
 
     pub fn add(&mut self, paths: Vec<PathBuf>) -> Result<AddReport> {
@@ -165,8 +178,15 @@ impl Store {
             });
             report.added += 1;
         }
+        tracing::info!(
+            added = report.added,
+            duplicates = report.duplicates,
+            unsupported = report.unsupported,
+            unavailable = report.unavailable,
+            "processed launcher entry batch"
+        );
         if report.added > 0 {
-            self.save_entries(entries)?;
+            self.save_entries("add_entries", entries)?;
         }
         Ok(report)
     }
@@ -174,27 +194,39 @@ impl Store {
     pub fn remove(&mut self, path: &Path) -> Result<()> {
         let mut entries = self.config.entries.clone();
         entries.retain(|entry| entry.path != path);
-        self.save_entries(entries)
+        self.save_entries("remove_entry", entries)
     }
 
-    fn save_entries(&mut self, entries: Vec<Entry>) -> Result<()> {
-        self.save(Configuration {
-            entries,
-            run_as_admin: self.config.run_as_admin,
-            reopen_at_cursor: self.config.reopen_at_cursor,
-            popup_placement: self.config.popup_placement,
-        })
+    fn save_entries(&mut self, operation: &'static str, entries: Vec<Entry>) -> Result<()> {
+        self.save(
+            operation,
+            Configuration {
+                entries,
+                run_as_admin: self.config.run_as_admin,
+                reopen_at_cursor: self.config.reopen_at_cursor,
+                popup_placement: self.config.popup_placement,
+            },
+        )
     }
 
-    fn save(&mut self, config: Configuration) -> Result<()> {
+    fn save(&mut self, operation: &'static str, config: Configuration) -> Result<()> {
+        if let Err(error) = self.persist(&config) {
+            tracing::error!(operation, file = %self.file.display(), entries = config.entries.len(), placement = ?config.popup_placement, error = %format_args!("{error:#}"), "configuration save failed");
+            return Err(error);
+        }
+        tracing::info!(operation, entries = config.entries.len(), config.run_as_admin, config.reopen_at_cursor, placement = ?config.popup_placement, "configuration saved");
+        self.config = config;
+        Ok(())
+    }
+
+    fn persist(&self, config: &Configuration) -> Result<()> {
         let parent = self.file.parent().context("启动列表没有父目录")?;
         fs::create_dir_all(parent).context("无法创建启动列表目录")?;
         let mut temp = tempfile::NamedTempFile::new_in(parent).context("无法创建临时配置文件")?;
-        serde_json::to_writer_pretty(&mut temp, &config)?;
-        temp.write_all(b"\n")?;
-        temp.as_file().sync_all()?;
+        serde_json::to_writer_pretty(&mut temp, config).context("无法写入临时配置文件")?;
+        temp.write_all(b"\n").context("无法完成临时配置文件写入")?;
+        temp.as_file().sync_all().context("无法将配置同步到磁盘")?;
         temp.persist(&self.file).context("无法保存启动列表")?;
-        self.config = config;
         Ok(())
     }
 }
@@ -225,6 +257,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reads_horizontal_offset_saved_before_vertical_offset_was_added() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("apps.json");
+        fs::write(
+            &path,
+            br#"{"entries":[],"popup_placement":{"anchor":"top_right","horizontal_offset":-24}}"#,
+        )?;
+        assert_eq!(
+            Store::load(path)?.popup_placement(),
+            PopupPlacement {
+                anchor: PopupAnchor::TopRight,
+                horizontal_offset: -24,
+                vertical_offset: 0
+            },
+        );
+        Ok(())
+    }
+
+    #[test]
     fn batches_skip_duplicates_and_unsupported_files_and_survive_reload() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("启动测试.lnk");
@@ -241,6 +292,7 @@ mod tests {
         let placement = PopupPlacement {
             anchor: PopupAnchor::BottomRight,
             horizontal_offset: -24,
+            vertical_offset: -18,
         };
         store.set_popup_placement(placement)?;
         store.set_reopen_at_cursor(true)?;

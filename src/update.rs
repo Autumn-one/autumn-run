@@ -5,7 +5,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{self, Command},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::desktop;
@@ -48,6 +48,12 @@ pub struct PreparedUpdate {
 }
 
 pub fn check() -> Result<Option<PreparedUpdate>> {
+    let started = Instant::now();
+    tracing::debug!(
+        current_version = VERSION,
+        target = TARGET,
+        "fetching the update manifest"
+    );
     ensure!(cfg!(target_arch = "x86_64"), "当前平台没有可用的自动更新包");
     let agent: Agent = Agent::config_builder()
         .https_only(true)
@@ -72,24 +78,36 @@ pub fn check() -> Result<Option<PreparedUpdate>> {
         .into_body()
         .into_reader()
         .take(MAX_MANIFEST + 1)
-        .read_to_end(&mut manifest)?;
+        .read_to_end(&mut manifest)
+        .context("无法读取 GitHub 更新信息")?;
     ensure!(manifest.len() as u64 <= MAX_MANIFEST, "更新信息过大");
     let manifest: Manifest = serde_json::from_slice(&manifest).context("更新信息格式有误")?;
+    tracing::debug!(published_version = %manifest.version, target = %manifest.target, bytes = manifest.bytes, "received update manifest");
     let Some(version) = manifest.newer_than(&Version::parse(VERSION)?)? else {
+        tracing::debug!(current_version = VERSION, published_version = %manifest.version, elapsed_ms = started.elapsed().as_millis(), "no newer stable update");
         return Ok(None);
     };
+    tracing::info!(%version, bytes = manifest.bytes, "downloading update");
     let response = agent
         .get(format!("{RELEASES}/download/v{version}/{ASSET}"))
         .call()
         .context("无法从 GitHub 下载更新")?;
-    let mut payload = Builder::new().prefix("autumn-run-download-").tempfile()?;
+    let mut payload = Builder::new()
+        .prefix("autumn-run-download-")
+        .tempfile()
+        .context("无法创建更新下载临时文件")?;
     verify(
         response.into_body().into_reader(),
         payload.as_file_mut(),
         manifest.bytes,
         &manifest.sha256,
-    )?;
-    payload.as_file().sync_all()?;
+    )
+    .context("无法读取或校验下载的更新包")?;
+    payload
+        .as_file()
+        .sync_all()
+        .context("无法将下载的更新包写入磁盘")?;
+    tracing::info!(%version, bytes = manifest.bytes, elapsed_ms = started.elapsed().as_millis(), "update downloaded and SHA-256 verified");
     Ok(Some(PreparedUpdate {
         version,
         payload,
@@ -119,20 +137,31 @@ impl PreparedUpdate {
     }
 
     pub fn install(&self) -> Result<()> {
-        let target = env::current_exe()?.canonicalize()?;
+        tracing::info!(version = %self.version, "staging verified update for installation");
+        let target = env::current_exe()?
+            .canonicalize()
+            .context("无法定位需要更新的程序")?;
         let parent = target.parent().context("无法定位程序目录")?;
         let stage = Builder::new()
             .prefix(STAGE_PREFIX)
             .tempdir_in(parent)
             .context("无法在程序目录准备更新，请确认该目录可写")?;
         let next = stage.path().join(PAYLOAD);
-        let mut file = File::create_new(&next)?;
-        verify(self.payload.reopen()?, &mut file, self.bytes, &self.sha256)?;
-        file.sync_all()?;
+        let mut file = File::create_new(&next).context("无法创建新版程序文件")?;
+        verify(
+            self.payload
+                .reopen()
+                .context("无法重新打开已下载的更新包")?,
+            &mut file,
+            self.bytes,
+            &self.sha256,
+        )
+        .context("无法复制或校验待安装的程序")?;
+        file.sync_all().context("无法将待安装的程序写入磁盘")?;
         drop(file);
         let helper = stage.path().join(HELPER);
-        fs::copy(&target, &helper)?;
-        Command::new(helper)
+        fs::copy(&target, &helper).context("无法复制更新助手程序")?;
+        let child = Command::new(helper)
             .arg(APPLY)
             .arg(process::id().to_string())
             .arg(&target)
@@ -141,6 +170,7 @@ impl PreparedUpdate {
             .spawn()
             .context("无法启动更新程序")?;
         let _ = stage.keep();
+        tracing::info!(version = %self.version, helper_pid = child.id(), "update helper started");
         Ok(())
     }
 }
@@ -182,6 +212,7 @@ pub fn handle_restart_arguments() -> Result<bool> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         [flag, parent, target, bytes, checksum] if flag == APPLY => {
+            tracing::info!("started in update helper mode");
             let helper = env::current_exe()?.canonicalize()?;
             let target = PathBuf::from(target).canonicalize()?;
             let stage = helper.parent().context("缺少更新目录")?;
@@ -199,19 +230,29 @@ pub fn handle_restart_arguments() -> Result<bool> {
             ) {
                 desktop::show_error(&error);
                 if stage.join(PAYLOAD).exists() || !stage.join(BACKUP).exists() {
+                    tracing::warn!("attempting to reopen Autumn Run after update failure");
                     restart(&target, stage).context("无法重新打开秋启")?;
                 }
             }
             Ok(true)
         }
         [flag, parent, stage] if flag == FINISH => {
+            tracing::info!("started in update cleanup mode");
             let stage = PathBuf::from(stage).canonicalize()?;
             validate_stage(&stage, &env::current_exe()?.canonicalize()?)?;
             desktop::wait_for_process(parent.to_str().context("更新进程编号无效")?.parse()?)?;
             for name in [HELPER, PAYLOAD, BACKUP] {
-                let _ = fs::remove_file(stage.join(name));
+                if let Err(error) = fs::remove_file(stage.join(name))
+                    && error.kind() != io::ErrorKind::NotFound
+                {
+                    tracing::warn!(file = name, %error, "failed to remove a temporary update file");
+                }
             }
-            let _ = fs::remove_dir(stage);
+            if let Err(error) = fs::remove_dir(stage) {
+                tracing::warn!(%error, "failed to remove the temporary update directory");
+            } else {
+                tracing::info!("update cleanup completed");
+            }
             Ok(false)
         }
         _ => Ok(false),
@@ -233,10 +274,18 @@ fn validate_stage(stage: &Path, target: &Path) -> Result<()> {
 fn replace_and_restart(target: &Path, stage: &Path, bytes: u64, sha256: &str) -> Result<()> {
     let next = stage.join(PAYLOAD);
     let backup = stage.join(BACKUP);
-    verify(File::open(&next)?, io::sink(), bytes, sha256)?;
+    verify(
+        File::open(&next).context("无法打开待安装的新版程序")?,
+        io::sink(),
+        bytes,
+        sha256,
+    )
+    .context("安装前校验新版程序失败")?;
     fs::copy(target, &backup).context("无法备份当前版本")?;
     fs::rename(&next, target).context("无法替换程序，请关闭程序的其他实例")?;
+    tracing::info!("installed the replacement executable");
     if let Err(error) = restart(target, stage) {
+        tracing::warn!(%error, "new executable failed to start; restoring backup");
         fs::rename(&backup, target).context("恢复上一个版本失败，旧程序仍保存在更新目录")?;
         return Err(error).context("无法启动新版，已恢复上一个版本");
     }
@@ -244,11 +293,15 @@ fn replace_and_restart(target: &Path, stage: &Path, bytes: u64, sha256: &str) ->
 }
 
 fn restart(target: &Path, stage: &Path) -> io::Result<()> {
-    Command::new(target)
+    let child = Command::new(target)
         .arg(FINISH)
         .arg(process::id().to_string())
         .arg(stage)
         .spawn()?;
+    tracing::info!(
+        child_pid = child.id(),
+        "started the launcher from the update helper"
+    );
     Ok(())
 }
 
