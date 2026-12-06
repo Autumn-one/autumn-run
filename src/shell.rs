@@ -20,7 +20,7 @@ use windows::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
                 CoTaskMemFree, CoUninitialize, DVASPECT_CONTENT, FORMATETC, IDataObject,
-                TYMED_HGLOBAL,
+                IPersistFile, STGM_READ, TYMED_HGLOBAL,
             },
             Ole::{
                 CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget,
@@ -29,12 +29,12 @@ use windows::{
             SystemServices::MODIFIERKEYS_FLAGS,
         },
         UI::Shell::{
-            Common::COMDLG_FILTERSPEC, DragQueryFileW, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
-            FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS, FileOpenDialog, HDROP, IFileOpenDialog,
-            SIGDN_FILESYSPATH,
+            Common::COMDLG_FILTERSPEC, DragFinish, DragQueryFileW, FOS_ALLOWMULTISELECT,
+            FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS, FileOpenDialog, HDROP,
+            IFileOpenDialog, IShellLinkW, SIGDN_FILESYSPATH, ShellLink,
         },
     },
-    core::{HRESULT, Ref, Result, implement, w},
+    core::{HRESULT, Interface, PCWSTR, Ref, Result, implement, w},
 };
 use windows_sys::Win32::{
     Graphics::Gdi::*,
@@ -44,7 +44,37 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::desktop::{self, Event};
+use crate::{
+    desktop::{self, Event},
+    store,
+};
+
+pub fn executable_target(path: &Path) -> Option<PathBuf> {
+    match store::extension(path).as_str() {
+        "EXE" | "COM" => Some(path.to_owned()),
+        "LNK" => {
+            let target = shortcut_target(path).ok()?;
+            matches!(store::extension(&target).as_str(), "EXE" | "COM").then_some(target)
+        }
+        _ => None,
+    }
+}
+
+fn shortcut_target(path: &Path) -> Result<PathBuf> {
+    let file = desktop::wide(path.as_os_str());
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.cast::<IPersistFile>()?
+            .Load(PCWSTR(file.as_ptr()), STGM_READ)?;
+        let mut target = vec![0; 32_768];
+        link.GetPath(&mut target, null_mut(), 0)?;
+        let length = target
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(target.len());
+        Ok(PathBuf::from(OsString::from_wide(&target[..length])))
+    }
+}
 
 pub fn choose_files(owner: isize) -> Result<Vec<PathBuf>> {
     unsafe {
@@ -79,18 +109,21 @@ pub fn choose_files(owner: isize) -> Result<Vec<PathBuf>> {
 pub fn install_drop_target(
     hwnd: windows_sys::Win32::Foundation::HWND,
     events: Sender<Event>,
+    elevated: bool,
 ) -> Result<()> {
     let hwnd = HWND(hwnd);
+    // GPUI 0.2.2 dereferences the CF_HDROP handle before calling DragQueryFileW.
+    unsafe { RevokeDragDrop(hwnd)? };
+    if elevated {
+        // The elevated window uses WM_DROPFILES for file transfers across integrity levels.
+        return Ok(());
+    }
     let target: IDropTarget = FileDropTarget {
         events,
         accepts_files: Cell::new(false),
     }
     .into();
-    unsafe {
-        // GPUI 0.2.2 dereferences the CF_HDROP handle before calling DragQueryFileW.
-        RevokeDragDrop(hwnd)?;
-        RegisterDragDrop(hwnd, &target)
-    }
+    unsafe { RegisterDragDrop(hwnd, &target) }
 }
 
 #[implement(IDropTarget)]
@@ -109,8 +142,7 @@ impl IDropTarget_Impl for FileDropTarget_Impl {
     ) -> Result<()> {
         let accepts = unsafe { data.ok()?.QueryGetData(&file_format()).is_ok() };
         self.accepts_files.set(accepts);
-        let active = set_drop_effect(effect, accepts);
-        let _ = self.events.send(Event::Dragging(active));
+        set_drop_effect(effect, accepts);
         Ok(())
     }
 
@@ -121,7 +153,6 @@ impl IDropTarget_Impl for FileDropTarget_Impl {
 
     fn DragLeave(&self) -> Result<()> {
         self.accepts_files.set(false);
-        let _ = self.events.send(Event::Dragging(false));
         Ok(())
     }
 
@@ -133,7 +164,6 @@ impl IDropTarget_Impl for FileDropTarget_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         let accepts = self.accepts_files.replace(false);
-        let _ = self.events.send(Event::Dragging(false));
         if set_drop_effect(effect, accepts) {
             let mut medium = unsafe { data.ok()?.GetData(&file_format())? };
             let paths = unsafe { read_drop_paths(HDROP(medium.u.hGlobal.0)) };
@@ -145,6 +175,15 @@ impl IDropTarget_Impl for FileDropTarget_Impl {
             }
         }
         Ok(())
+    }
+}
+
+pub fn receive_drop(drop: windows_sys::Win32::UI::Shell::HDROP) -> Vec<PathBuf> {
+    let drop = HDROP(drop);
+    unsafe {
+        let paths = read_drop_paths(drop);
+        DragFinish(drop);
+        paths
     }
 }
 
@@ -188,21 +227,28 @@ unsafe fn read_drop_paths(drop: HDROP) -> Vec<PathBuf> {
     paths
 }
 
-pub fn load_icons(paths: Vec<PathBuf>) -> Vec<(PathBuf, Arc<RenderImage>)> {
+pub struct EntryDetails {
+    pub path: PathBuf,
+    pub icon: Option<Arc<RenderImage>>,
+    pub target: Option<PathBuf>,
+}
+
+pub fn load_entry_details(paths: Vec<PathBuf>) -> Vec<EntryDetails> {
     // GPUI uses the Windows thread pool for background work. Its threads use the MTA.
     let apartment = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if apartment.is_err() {
         return Vec::new();
     }
-    let icons = paths
+    let details = paths
         .into_iter()
-        .filter_map(|path| {
-            let icon = load_icon(&path)?;
-            Some((path, icon))
+        .map(|path| EntryDetails {
+            icon: load_icon(&path),
+            target: executable_target(&path),
+            path,
         })
         .collect();
     unsafe { CoUninitialize() };
-    icons
+    details
 }
 
 fn load_icon(path: &Path) -> Option<Arc<RenderImage>> {

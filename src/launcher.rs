@@ -1,16 +1,22 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result};
 use gpui::{
     App, Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    ObjectFit, Render, RenderImage, SharedString, Window, WindowBounds, WindowKind, WindowOptions,
-    div, img, prelude::*, px, rgb, size,
+    MouseButton, ObjectFit, Render, RenderImage, SharedString, Window, WindowBounds, WindowKind,
+    WindowOptions, div, img, prelude::*, px, rgb, size,
 };
 
 use crate::{
     desktop::{self, Desktop, Event, HEIGHT, WIDTH},
-    shell,
-    store::{self, AddReport, Entry, Store},
+    running::{self, RunningWindow},
+    shell, startup,
+    store::{AddReport, Entry, Store},
     update::{self, PreparedUpdate},
 };
 
@@ -20,16 +26,19 @@ const HOVER: u32 = 0xF6EFE5;
 const LINE: u32 = 0xDED6C9;
 const TEXT: u32 = 0x27231F;
 const MUTED: u32 = 0x655C52;
-const ACCENT: u32 = 0xF4BD7B;
-const ACCENT_HOVER: u32 = 0xF9CD95;
-const ACCENT_PRESSED: u32 = 0xE9A759;
 const ACCENT_TEXT: u32 = 0x874311;
 const ACCENT_SURFACE: u32 = 0xFAEBDC;
 const ACCENT_LINE: u32 = 0xBC8359;
-const DROP_LINE: u32 = 0xAA9782;
 const DANGER: u32 = 0xA33430;
+const RUNNING: u32 = 0x3F7958;
+const GRID_COLUMNS: usize = 4;
 
-pub fn start(store: Store, cx: &mut App) -> Result<()> {
+pub fn start(
+    store: Store,
+    elevated: bool,
+    startup_error: Option<String>,
+    cx: &mut App,
+) -> Result<()> {
     let mut pixels = image::load_from_memory_with_format(
         include_bytes!("../assets/autumn-run.png"),
         image::ImageFormat::Png,
@@ -50,7 +59,7 @@ pub fn start(store: Store, cx: &mut App) -> Result<()> {
             kind: WindowKind::PopUp,
             show: false,
             focus: false,
-            is_movable: false,
+            is_movable: true,
             is_resizable: false,
             is_minimizable: false,
             ..Default::default()
@@ -61,15 +70,14 @@ pub fn start(store: Store, cx: &mut App) -> Result<()> {
                 desktop::hide_popup(desktop::hwnd(window));
                 false
             });
-            cx.new(|cx| Launcher::new(store, logo, cx))
+            cx.new(|cx| Launcher::new(store, logo, elevated, startup_error, cx))
         },
     )?;
 
-    handle.update(cx, |launcher, window, _| {
+    handle.update(cx, |_, window, _| {
         let hwnd = desktop::hwnd(window);
-        desktop::configure_popup(hwnd);
-        shell::install_drop_target(hwnd, events)?;
-        launcher.show(window);
+        desktop::configure_popup(hwnd, elevated)?;
+        shell::install_drop_target(hwnd, events, elevated)?;
         Ok::<_, anyhow::Error>(())
     })??;
 
@@ -83,12 +91,35 @@ pub fn start(store: Store, cx: &mut App) -> Result<()> {
             if handle
                 .update(cx, |launcher, window, cx| {
                     match event {
-                        Event::Show if !launcher.choosing => launcher.show(window),
-                        Event::Dragging(active) => launcher.dragging = active,
-                        Event::Dropped(paths) => launcher.add(paths, cx),
+                        Event::Show if !launcher.modal() => launcher.show(window, cx),
+                        Event::FocusLost if !launcher.modal() => {
+                            desktop::dismiss_unfocused(desktop::hwnd(window));
+                        }
+                        Event::OutsideRelease if !launcher.modal() => {
+                            desktop::hide_popup(desktop::hwnd(window));
+                        }
+                        Event::Dropped(paths) if !launcher.restarting => launcher.add(paths, cx),
                         _ => {}
                     }
                     cx.notify();
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+    .detach();
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            if handle
+                .update(cx, |launcher, window, cx| {
+                    if desktop::popup_is_visible(desktop::hwnd(window))
+                        && launcher.page != Page::Settings
+                    {
+                        launcher.refresh_running(cx);
+                    }
                 })
                 .is_err()
             {
@@ -105,11 +136,25 @@ struct Launcher {
     logo: Arc<RenderImage>,
     focus: FocusHandle,
     icons: HashMap<PathBuf, Arc<RenderImage>>,
+    targets: HashMap<PathBuf, PathBuf>,
+    windows: Vec<RunningWindow>,
+    running_icons: HashMap<PathBuf, Option<Arc<RenderImage>>>,
+    page: Page,
+    previous_tab: Page,
     managing: bool,
     choosing: bool,
-    dragging: bool,
+    elevated: bool,
+    starts_at_logon: bool,
+    restarting: bool,
     status: Option<(String, bool)>,
     updates: UpdateState,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Page {
+    Common,
+    Running,
+    Settings,
 }
 
 enum UpdateState {
@@ -120,8 +165,22 @@ enum UpdateState {
 }
 
 impl Launcher {
-    fn new(store: Store, logo: Arc<RenderImage>, cx: &mut Context<Self>) -> Self {
-        Self::request_icons(store.entries(), cx);
+    fn new(
+        store: Store,
+        logo: Arc<RenderImage>,
+        elevated: bool,
+        startup_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::load_entries(store.entries(), cx);
+        let mut status = startup_error.map(|error| (error, true));
+        let starts_at_logon = match startup::starts_at_logon() {
+            Ok(enabled) => enabled,
+            Err(error) => {
+                status.get_or_insert_with(|| (format!("{error:#}"), true));
+                false
+            }
+        };
         cx.spawn(async move |this, cx| {
             while this
                 .update(cx, |this, cx| this.check_updates(false, cx))
@@ -138,10 +197,17 @@ impl Launcher {
             logo,
             focus: cx.focus_handle(),
             icons: HashMap::new(),
+            targets: HashMap::new(),
+            windows: Vec::new(),
+            running_icons: HashMap::new(),
+            page: Page::Common,
+            previous_tab: Page::Common,
             managing: false,
             choosing: false,
-            dragging: false,
-            status: None,
+            elevated,
+            starts_at_logon,
+            restarting: false,
+            status,
             updates: UpdateState::Idle,
         }
     }
@@ -184,7 +250,7 @@ impl Launcher {
             self.check_updates(true, cx);
             return;
         }
-        if !matches!(self.updates, UpdateState::Ready(_)) || self.choosing {
+        if !matches!(self.updates, UpdateState::Ready(_)) || self.modal() {
             return;
         }
         let UpdateState::Ready(prepared) =
@@ -211,13 +277,18 @@ impl Launcher {
         .detach();
     }
 
-    fn show(&self, window: &mut Window) {
+    fn modal(&self) -> bool {
+        self.choosing || self.restarting
+    }
+
+    fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_running(cx);
         desktop::show_popup(desktop::hwnd(window));
         self.focus.focus(window);
     }
 
     fn choose(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.choosing || matches!(self.updates, UpdateState::Installing) {
+        if self.modal() || matches!(self.updates, UpdateState::Installing) {
             return;
         }
         self.choosing = true;
@@ -243,7 +314,10 @@ impl Launcher {
         let previous = self.store.entries().len();
         self.status = Some(match self.store.add(paths) {
             Ok(report) => {
-                Self::request_icons(&self.store.entries()[previous..], cx);
+                Self::load_entries(&self.store.entries()[previous..], cx);
+                if report.added > 0 {
+                    self.page = Page::Common;
+                }
                 (
                     format_report(&report),
                     report.added == 0 && (report.unavailable > 0 || report.unsupported > 0),
@@ -254,20 +328,30 @@ impl Launcher {
         cx.notify();
     }
 
-    fn request_icons(entries: &[Entry], cx: &mut Context<Self>) {
+    fn load_entries(entries: &[Entry], cx: &mut Context<Self>) {
         if entries.is_empty() {
             return;
         }
         let paths = entries.iter().map(|entry| entry.path.clone()).collect();
         let task = cx
             .background_executor()
-            .spawn(async move { shell::load_icons(paths) });
+            .spawn(async move { shell::load_entry_details(paths) });
         cx.spawn(async move |this, cx| {
-            let icons = task.await;
+            let details = task.await;
             let _ = this.update(cx, |this, cx| {
-                for (path, image) in icons {
-                    if this.store.entries().iter().any(|entry| entry.path == path) {
-                        this.icons.insert(path, image);
+                for detail in details {
+                    if this
+                        .store
+                        .entries()
+                        .iter()
+                        .any(|entry| entry.path == detail.path)
+                    {
+                        if let Some(icon) = detail.icon {
+                            this.icons.insert(detail.path.clone(), icon);
+                        }
+                        if let Some(target) = detail.target {
+                            this.targets.insert(detail.path, target);
+                        }
                     }
                 }
                 cx.notify();
@@ -276,215 +360,323 @@ impl Launcher {
         .detach();
     }
 
+    fn refresh_running(&mut self, cx: &mut Context<Self>) {
+        let windows = running::list();
+        if self.windows == windows {
+            return;
+        }
+        self.windows = windows;
+        self.running_icons.retain(|path, _| {
+            self.windows
+                .iter()
+                .any(|window| window.executable.as_ref() == Some(path))
+        });
+        let mut paths = Vec::new();
+        for path in self
+            .windows
+            .iter()
+            .filter_map(|window| window.executable.as_ref())
+        {
+            if let std::collections::hash_map::Entry::Vacant(icon) =
+                self.running_icons.entry(path.clone())
+            {
+                icon.insert(None);
+                paths.push(path.clone());
+            }
+        }
+        if !paths.is_empty() {
+            let icons = cx
+                .background_executor()
+                .spawn(async move { shell::load_entry_details(paths) });
+            cx.spawn(async move |this, cx| {
+                let icons = icons.await;
+                let _ = this.update(cx, |this, cx| {
+                    for detail in icons {
+                        if let Some(slot) = this.running_icons.get_mut(&detail.path) {
+                            *slot = detail.icon;
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn open_entry(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        // A window can open or close before the next refresh.
+        self.refresh_running(cx);
+        let target = shell::executable_target(path);
+        let running = target
+            .as_deref()
+            .and_then(|target| self.windows.iter().find(|window| window.matches(target)));
+        let hwnd = desktop::hwnd(window);
+        let result = match running {
+            Some(running) => running.activate(),
+            None => desktop::launch(hwnd, path),
+        };
+        self.finish_open(result, window, cx);
+    }
+
+    fn finish_open(&mut self, result: Result<()>, window: &mut Window, cx: &mut Context<Self>) {
+        match result {
+            Ok(()) => {
+                self.status = None;
+                desktop::hide_popup(desktop::hwnd(window));
+            }
+            Err(error) => self.status = Some((format!("{error:#}"), true)),
+        }
+        cx.notify();
+    }
+
+    fn toggle_logon(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.restarting {
+            return;
+        }
+        let enabled = !self.starts_at_logon;
+        match startup::set_starts_at_logon(enabled) {
+            Ok(()) => {
+                self.starts_at_logon = enabled;
+                self.status = None;
+            }
+            Err(error) => self.status = Some((format!("{error:#}"), true)),
+        }
+        cx.notify();
+    }
+
+    fn toggle_admin(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal() || matches!(self.updates, UpdateState::Installing) {
+            return;
+        }
+        self.restarting = true;
+        self.status = Some(("正在重启…".into(), false));
+        cx.notify();
+        let as_admin = !self.store.run_as_admin();
+        let elevated = self.elevated;
+        let owner = desktop::hwnd(window) as isize;
+        cx.spawn(async move |this, cx| {
+            let result = startup::restart(owner as _, elevated, as_admin);
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => cx.quit(),
+                Err(error) => {
+                    this.restarting = false;
+                    this.status = Some((format!("{error:#}"), true));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn common_grid(&self, cx: &Context<Self>) -> Div {
+        let add = app_tile("add", "添加软件".into(), None, "\u{E710}", false)
+            .border_color(rgb(ACCENT_LINE))
+            .bg(rgb(ACCENT_SURFACE))
+            .on_click(cx.listener(Self::choose));
+        let apps = self
+            .store
+            .entries()
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| self.entry_tile(index, entry, cx));
+        grid("common-grid", std::iter::once(add).chain(apps).collect())
+    }
+
     fn entry_tile(&self, index: usize, entry: &Entry, cx: &Context<Self>) -> gpui::Stateful<Div> {
         let path = entry.path.clone();
-        let name = SharedString::from(entry.name.clone());
-        let caption = match store::extension(&entry.path).as_str() {
-            "LNK" => "快捷方式".into(),
-            "URL" => "网页快捷方式".into(),
-            extension => extension.to_owned(),
-        };
-        let image = self.icons.get(&entry.path).cloned();
-        let icon = div()
+        let running = self
+            .targets
+            .get(&path)
+            .is_some_and(|target| self.windows.iter().any(|window| window.matches(target)));
+        let tile = app_tile(
+            ("app", index),
+            entry.name.clone().into(),
+            self.icons.get(&path).cloned(),
+            "\u{ECAA}",
+            running,
+        );
+        if self.managing {
+            tile.child(
+                square_button(("remove", index), "\u{E74D}", DANGER)
+                    .absolute()
+                    .right(px(3.0))
+                    .top(px(3.0))
+                    .size(px(22.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.status = Some(match this.store.remove(&path) {
+                            Ok(()) => {
+                                this.icons.remove(&path);
+                                this.targets.remove(&path);
+                                this.managing = !this.store.entries().is_empty();
+                                ("已移除启动项".into(), false)
+                            }
+                            Err(error) => (format!("移除失败：{error:#}"), true),
+                        });
+                        cx.notify();
+                    })),
+            )
+        } else {
+            tile.on_click(cx.listener(move |this, _, window, cx| {
+                this.open_entry(&path, window, cx);
+            }))
+        }
+    }
+
+    fn running_grid(&self, cx: &Context<Self>) -> Div {
+        if self.windows.is_empty() {
+            return div()
+                .px_1()
+                .py_3()
+                .text_color(rgb(MUTED))
+                .child("没有正在运行的窗口");
+        }
+        grid(
+            "running-grid",
+            self.windows
+                .iter()
+                .enumerate()
+                .map(|(index, running)| {
+                    let icon = running
+                        .executable
+                        .as_ref()
+                        .and_then(|path| self.running_icons.get(path))
+                        .cloned()
+                        .flatten();
+                    let tile = app_tile(
+                        ("window", index),
+                        running.title.clone().into(),
+                        icon,
+                        "\u{E737}",
+                        false,
+                    );
+                    let running = running.clone();
+                    tile.on_click(cx.listener(move |this, _, window, cx| {
+                        let result = running.activate();
+                        this.refresh_running(cx);
+                        this.finish_open(result, window, cx);
+                    }))
+                })
+                .collect(),
+        )
+    }
+
+    fn tab_bar(&self, cx: &Context<Self>) -> Div {
+        div()
             .flex()
             .flex_none()
             .items_center()
-            .justify_center()
-            .size(px(40.0))
-            .rounded(px(10.0))
-            .bg(rgb(ACCENT_SURFACE))
-            .map(|icon| match image {
-                Some(image) => icon.child(img(image).object_fit(ObjectFit::Contain).size(px(28.0))),
-                None => icon.child(glyph("\u{ECAA}", 19.0, ACCENT_TEXT)),
-            });
-
-        div()
-            .id(("app", index))
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap(px(11.0))
-            .h(px(65.0))
-            .px_3()
-            .rounded(px(11.0))
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(LINE))
-            .child(icon)
-            .child(div().flex_1().min_w_0().child(entry_text(name, caption)))
-            .when(self.managing, |tile| {
-                tile.child(
-                    square_button(("remove", index), "\u{E74D}", DANGER).on_click(cx.listener({
-                        let path = path.clone();
-                        move |this, _, _, cx| {
-                            this.status = Some(match this.store.remove(&path) {
-                                Ok(()) => {
-                                    this.icons.remove(&path);
-                                    this.managing = !this.store.entries().is_empty();
-                                    ("已移除启动项".into(), false)
-                                }
-                                Err(error) => (format!("移除失败：{error:#}"), true),
-                            });
-                            cx.notify();
-                        }
-                    })),
-                )
-            })
-            .when(!self.managing, |tile| {
-                tile.cursor_pointer()
-                    .hover(|tile| tile.bg(rgb(HOVER)).border_color(rgb(ACCENT_LINE)))
-                    .active(|tile| tile.bg(rgb(ACCENT_SURFACE)))
-                    .child(glyph("\u{E8A7}", 13.0, MUTED))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let hwnd = desktop::hwnd(window);
-                        match desktop::launch(hwnd, &path) {
-                            Ok(()) => {
-                                this.status = None;
-                                desktop::hide_popup(hwnd);
-                            }
-                            Err(error) => {
-                                this.status = Some((format!("启动失败：{error:#}"), true))
-                            }
-                        }
+            .gap_2()
+            .pb_3()
+            .child(
+                tab("common", "常用", self.page == Page::Common).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.page = Page::Common;
                         cx.notify();
-                    }))
-            })
+                    },
+                )),
+            )
+            .child(
+                tab("running", "运行中", self.page == Page::Running).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.page = Page::Running;
+                        this.managing = false;
+                        this.refresh_running(cx);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(div().flex_1())
+            .when(
+                self.page == Page::Common && !self.store.entries().is_empty(),
+                |bar| {
+                    bar.child(
+                        tab(
+                            "manage",
+                            if self.managing { "完成" } else { "管理" },
+                            self.managing,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.managing = !this.managing;
+                            this.status = None;
+                            cx.notify();
+                        })),
+                    )
+                },
+            )
+    }
+
+    fn settings(&self, cx: &Context<Self>) -> Div {
+        let admin_note = if self.elevated {
+            "当前使用管理员权限，切换后自动重启"
+        } else if self.store.run_as_admin() {
+            "当前使用普通权限，切换后自动重启"
+        } else {
+            "切换后自动重启，开启时可能需要 Windows 授权"
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pb_1()
+                    .child(
+                        square_button("settings-back", "\u{E72B}", MUTED).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.page = this.previous_tab;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("设置"),
+                    ),
+            )
+            .child(
+                switch_row(
+                    "logon",
+                    "开机启动",
+                    "登录 Windows 后在后台启动秋启",
+                    self.starts_at_logon,
+                )
+                .on_click(cx.listener(Self::toggle_logon)),
+            )
+            .child(
+                switch_row(
+                    "admin",
+                    "以管理员身份启动",
+                    admin_note,
+                    self.store.run_as_admin(),
+                )
+                .on_click(cx.listener(Self::toggle_admin)),
+            )
     }
 }
 
 impl Render for Launcher {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let entries = self.store.entries();
-        let update_ready = matches!(self.updates, UpdateState::Ready(_));
         let update_label = match self.updates {
             UpdateState::Idle => "检查更新",
             UpdateState::Checking => "正在检查…",
             UpdateState::Ready(_) => "重启更新",
             UpdateState::Installing => "正在更新…",
         };
-        let update_button = div()
-            .id("update")
-            .flex_none()
-            .px_2()
-            .py_1()
-            .rounded(px(6.0))
-            .when(update_ready, |button| {
-                button.bg(rgb(ACCENT_SURFACE)).text_color(rgb(ACCENT_TEXT))
-            })
-            .when(
-                matches!(self.updates, UpdateState::Idle | UpdateState::Ready(_)),
-                |button| {
-                    button
-                        .cursor_pointer()
-                        .hover(|button| button.bg(rgb(HOVER)))
-                        .on_click(cx.listener(Self::update_clicked))
-                },
-            )
-            .child(update_label);
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .flex_none()
-            .h(px(76.0))
-            .px_5()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(
-                img(self.logo.clone())
-                    .flex_none()
-                    .object_fit(ObjectFit::Contain)
-                    .size(px(43.0)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(21.0))
-                            .font_weight(FontWeight::BOLD)
-                            .line_height(px(26.0))
-                            .child("秋启"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(MUTED))
-                            .child("快速启动"),
-                    ),
-            )
-            .child(
-                div()
-                    .id("add")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(7.0))
-                    .px_3()
-                    .h(px(34.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(ACCENT))
-                    .text_color(rgb(TEXT))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .hover(|button| button.bg(rgb(ACCENT_HOVER)))
-                    .active(|button| button.bg(rgb(ACCENT_PRESSED)))
-                    .child(glyph("\u{E710}", 13.0, TEXT))
-                    .child("添加软件")
-                    .on_click(cx.listener(Self::choose)),
-            )
-            .child(
-                square_button("hide", "\u{E711}", MUTED).on_click(|_, window, _| {
-                    desktop::hide_popup(desktop::hwnd(window));
-                }),
-            );
-
-        let section = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .flex_none()
-            .h(px(47.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(15.0))
-                            .child("我的应用"),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(MUTED))
-                            .text_size(px(12.0))
-                            .child(entries.len().to_string()),
-                    ),
-            )
-            .when(!entries.is_empty(), |section| {
-                section.child(
-                    div()
-                        .id("manage")
-                        .px_2()
-                        .py_1()
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .text_color(rgb(if self.managing { ACCENT_TEXT } else { MUTED }))
-                        .hover(|button| button.bg(rgb(HOVER)))
-                        .child(if self.managing { "完成" } else { "管理" })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.managing = !this.managing;
-                            this.status = None;
-                            cx.notify();
-                        })),
-                )
-            });
+        let update_button = tab(
+            "update",
+            update_label,
+            matches!(self.updates, UpdateState::Ready(_)),
+        )
+        .when(
+            matches!(self.updates, UpdateState::Idle | UpdateState::Ready(_)),
+            |button| button.on_click(cx.listener(Self::update_clicked)),
+        );
 
         div()
             .flex()
@@ -497,8 +689,11 @@ impl Render for Launcher {
             .font_family("Microsoft YaHei UI")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && !this.choosing {
-                    if this.managing {
+                if event.keystroke.key == "escape" && !this.modal() {
+                    if this.page == Page::Settings {
+                        this.page = this.previous_tab;
+                        cx.notify();
+                    } else if this.managing {
                         this.managing = false;
                         cx.notify();
                     } else {
@@ -507,46 +702,64 @@ impl Render for Launcher {
                     cx.stop_propagation();
                 }
             }))
-            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .h(px(43.0))
+                    .px_3()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        div()
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                desktop::move_popup(desktop::hwnd(window));
+                            })
+                            .flex()
+                            .flex_1()
+                            .h_full()
+                            .items_center()
+                            .gap_2()
+                            .px_1()
+                            .text_color(rgb(MUTED))
+                            .child(
+                                img(self.logo.clone())
+                                    .object_fit(ObjectFit::Contain)
+                                    .size(px(21.0)),
+                            )
+                            .child("秋启"),
+                    )
+                    .child(
+                        tab("settings", "设置", self.page == Page::Settings).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if this.page != Page::Settings {
+                                    this.previous_tab = this.page;
+                                    this.page = Page::Settings;
+                                    this.managing = false;
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        square_button("hide", "\u{E711}", MUTED).on_click(|_, window, _| {
+                            desktop::hide_popup(desktop::hwnd(window));
+                        }),
+                    ),
+            )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .px_5()
-                    .pb_4()
-                    .child(section)
-                    .map(|body| {
-                        if self.dragging || entries.is_empty() {
-                            body.child(drop_surface(self.dragging))
-                        } else {
-                            body.child(
-                                div()
-                                    .id("app-list")
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .gap(px(8.0))
-                                    .overflow_y_scroll()
-                                    .children(entries.chunks(2).enumerate().map(|(row, items)| {
-                                        div()
-                                            .flex()
-                                            .flex_none()
-                                            .gap(px(8.0))
-                                            .w_full()
-                                            .children(items.iter().enumerate().map(
-                                                |(column, entry)| {
-                                                    self.entry_tile(row * 2 + column, entry, cx)
-                                                },
-                                            ))
-                                            .when(items.len() == 1, |row| {
-                                                row.child(div().flex_1().min_w_0())
-                                            })
-                                    })),
-                            )
-                        }
+                    .px_4()
+                    .py_3()
+                    .map(|body| match self.page {
+                        Page::Common => body.child(self.tab_bar(cx)).child(self.common_grid(cx)),
+                        Page::Running => body.child(self.tab_bar(cx)).child(self.running_grid(cx)),
+                        Page::Settings => body.child(self.settings(cx)),
                     }),
             )
             .child(
@@ -556,8 +769,8 @@ impl Render for Launcher {
                     .justify_between()
                     .gap_4()
                     .flex_none()
-                    .h(px(49.0))
-                    .px_5()
+                    .h(px(40.0))
+                    .px_4()
                     .border_t_1()
                     .border_color(rgb(LINE))
                     .text_size(px(11.0))
@@ -571,98 +784,160 @@ impl Render for Launcher {
                             .child(message.clone()),
                         None => hint("鼠标中键", "唤出"),
                     })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_3()
-                            .child(update_button)
-                            .child(hint(
-                                "Esc",
-                                if self.managing {
-                                    "结束管理"
-                                } else {
-                                    "隐藏"
-                                },
-                            )),
-                    ),
+                    .child(update_button),
             )
     }
 }
 
-fn drop_surface(dragging: bool) -> Div {
+fn grid(id: &'static str, tiles: Vec<gpui::Stateful<Div>>) -> Div {
+    let mut rows = Vec::new();
+    let mut tiles = tiles.into_iter();
+    while tiles.len() > 0 {
+        let mut row = div().flex().flex_none().gap_2();
+        for _ in 0..GRID_COLUMNS {
+            row = row.child(div().flex_1().min_w_0().children(tiles.next()));
+        }
+        rows.push(row);
+    }
+    div().flex().flex_col().flex_1().min_h_0().child(
+        div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .overflow_y_scroll()
+            .children(rows),
+    )
+}
+
+fn app_tile(
+    id: impl Into<gpui::ElementId>,
+    name: SharedString,
+    image: Option<Arc<RenderImage>>,
+    symbol: &'static str,
+    running: bool,
+) -> gpui::Stateful<Div> {
     div()
+        .id(id)
+        .relative()
         .flex()
         .flex_col()
-        .flex_1()
+        .w_full()
+        .min_w_0()
+        .h(px(82.0))
         .items_center()
         .justify_center()
-        .gap_3()
-        .rounded(px(13.0))
+        .gap_2()
+        .px_2()
+        .rounded(px(9.0))
+        .bg(rgb(PANEL))
         .border_1()
-        .border_dashed()
-        .border_color(rgb(if dragging { ACCENT_TEXT } else { DROP_LINE }))
-        .bg(rgb(if dragging { ACCENT_SURFACE } else { PANEL }))
+        .border_color(rgb(LINE))
+        .cursor_pointer()
+        .hover(|tile| tile.bg(rgb(HOVER)).border_color(rgb(ACCENT_LINE)))
+        .active(|tile| tile.bg(rgb(ACCENT_SURFACE)))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(60.0))
-                .rounded(px(16.0))
-                .bg(rgb(if dragging {
-                    ACCENT_HOVER
-                } else {
-                    ACCENT_SURFACE
-                }))
-                .border_1()
-                .border_color(rgb(ACCENT_LINE))
-                .child(glyph("\u{E896}", 28.0, ACCENT_TEXT)),
+                .size(px(34.0))
+                .rounded(px(8.0))
+                .bg(rgb(ACCENT_SURFACE))
+                .map(|icon| match image {
+                    Some(image) => {
+                        icon.child(img(image).object_fit(ObjectFit::Contain).size(px(28.0)))
+                    }
+                    None => icon.child(glyph(symbol, 17.0, ACCENT_TEXT)),
+                }),
         )
+        .child(div().w_full().truncate().text_center().child(name))
+        .when(running, |tile| {
+            tile.child(
+                div()
+                    .absolute()
+                    .top(px(7.0))
+                    .left(px(7.0))
+                    .size(px(7.0))
+                    .rounded_full()
+                    .bg(rgb(RUNNING)),
+            )
+        })
+}
+
+fn tab(id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px_3()
+        .py_1()
+        .rounded(px(6.0))
+        .text_color(rgb(if selected { ACCENT_TEXT } else { MUTED }))
+        .when(selected, |tab| {
+            tab.bg(rgb(ACCENT_SURFACE))
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .cursor_pointer()
+        .hover(|tab| tab.bg(rgb(HOVER)))
+        .child(label)
+}
+
+fn switch_row(
+    id: &'static str,
+    title: &'static str,
+    detail: &'static str,
+    enabled: bool,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .px_4()
+        .py_3()
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(rgb(LINE))
+        .bg(rgb(PANEL))
+        .cursor_pointer()
+        .hover(|row| row.bg(rgb(HOVER)))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .items_center()
                 .gap_1()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                 .child(
                     div()
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(if dragging {
-                            "松开鼠标添加"
-                        } else {
-                            "拖放程序或快捷方式"
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
+                        .text_size(px(11.0))
                         .text_color(rgb(MUTED))
-                        .child("支持 .exe、.lnk、.url 等文件"),
+                        .child(detail),
                 ),
         )
-}
-
-fn entry_text(name: SharedString, caption: String) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .min_w_0()
         .child(
             div()
-                .truncate()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(name),
-        )
-        .child(
-            div()
-                .truncate()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
                 .text_size(px(11.0))
                 .text_color(rgb(MUTED))
-                .child(caption),
+                .child(if enabled { "开" } else { "关" })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .when(enabled, |track| track.justify_end())
+                        .w(px(35.0))
+                        .h(px(20.0))
+                        .px(px(3.0))
+                        .rounded_full()
+                        .bg(rgb(if enabled { ACCENT_TEXT } else { LINE }))
+                        .child(div().size(px(14.0)).rounded_full().bg(rgb(PANEL))),
+                ),
         )
 }
 

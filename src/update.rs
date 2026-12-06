@@ -8,7 +8,8 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use crate::desktop;
+use anyhow::{Context, Result, ensure};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -17,12 +18,6 @@ use ureq::{
     Agent,
     tls::{RootCerts, TlsConfig, TlsProvider},
 };
-use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
-    System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
-};
-
-use crate::desktop;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES: &str = "https://github.com/Autumn-one/autumn-run/releases";
@@ -195,7 +190,7 @@ pub fn handle_restart_arguments() -> Result<bool> {
                 "无法识别更新程序"
             );
             validate_stage(stage, &target)?;
-            wait_for_process(parent.to_str().context("更新进程编号无效")?.parse()?)?;
+            desktop::wait_for_process(parent.to_str().context("更新进程编号无效")?.parse()?)?;
             if let Err(error) = replace_and_restart(
                 &target,
                 stage,
@@ -212,7 +207,7 @@ pub fn handle_restart_arguments() -> Result<bool> {
         [flag, parent, stage] if flag == FINISH => {
             let stage = PathBuf::from(stage).canonicalize()?;
             validate_stage(&stage, &env::current_exe()?.canonicalize()?)?;
-            wait_for_process(parent.to_str().context("更新进程编号无效")?.parse()?)?;
+            desktop::wait_for_process(parent.to_str().context("更新进程编号无效")?.parse()?)?;
             for name in [HELPER, PAYLOAD, BACKUP] {
                 let _ = fs::remove_file(stage.join(name));
             }
@@ -254,23 +249,6 @@ fn restart(target: &Path, stage: &Path) -> io::Result<()> {
         .arg(process::id().to_string())
         .arg(stage)
         .spawn()?;
-    Ok(())
-}
-
-fn wait_for_process(pid: u32) -> Result<()> {
-    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-    if handle.is_null() {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-            return Ok(());
-        }
-        return Err(error).context("无法等待更新进程结束");
-    }
-    let waited = unsafe { WaitForSingleObject(handle, 30_000) };
-    unsafe { CloseHandle(handle) };
-    if waited != WAIT_OBJECT_0 {
-        bail!("更新进程未在预期时间内结束");
-    }
     Ok(())
 }
 

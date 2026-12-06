@@ -14,13 +14,19 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::{
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT,
-            WPARAM,
+            CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, HWND,
+            LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
         },
         Graphics::{Dwm::*, Gdi::*},
-        System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{CreateMutexExW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        },
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+            },
             Shell::*,
             WindowsAndMessaging::*,
         },
@@ -28,18 +34,23 @@ use windows_sys::{
     w,
 };
 
+use crate::shell;
+
 pub const WIDTH: i32 = 544;
 pub const HEIGHT: i32 = 444;
 
 const HOST_CLASS: *const u16 = w!("AutumnRun.Host");
 const TRAY_EVENT: u32 = WM_APP + 1;
 const SHOW_EVENT: u32 = WM_APP + 2;
-const MENU_SHOW: usize = 1;
-const MENU_QUIT: usize = 2;
+const OUTSIDE_RELEASE_EVENT: u32 = WM_APP + 3;
+const MENU_QUIT: usize = 1;
 const APP_ICON_RESOURCE: usize = 101;
+const WM_COPYGLOBALDATA: u32 = 0x0049;
 
 thread_local! {
     static HOST: Cell<HWND> = const { Cell::new(null_mut()) };
+    static POPUP: Cell<HWND> = const { Cell::new(null_mut()) };
+    static MOVING: Cell<bool> = const { Cell::new(false) };
     static EVENTS: RefCell<Option<Sender<Event>>> = const { RefCell::new(None) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
 }
@@ -47,7 +58,8 @@ thread_local! {
 pub enum Event {
     Show,
     Quit,
-    Dragging(bool),
+    FocusLost,
+    OutsideRelease,
     Dropped(Vec<PathBuf>),
 }
 
@@ -55,19 +67,20 @@ pub struct Instance(HANDLE);
 
 impl Instance {
     pub fn claim() -> Result<Option<Self>> {
-        let handle = unsafe { CreateMutexW(null(), 0, w!("Local\\AutumnRun.Launcher")) };
+        let handle = unsafe {
+            CreateMutexExW(
+                null(),
+                w!("Local\\AutumnRun.Launcher"),
+                0,
+                PROCESS_SYNCHRONIZE,
+            )
+        };
         let error = unsafe { GetLastError() };
         if handle.is_null() {
             return Err(io::Error::from_raw_os_error(error as i32)).context("无法启动秋启");
         }
         let instance = Self(handle);
         if error == ERROR_ALREADY_EXISTS {
-            unsafe {
-                let host = FindWindowW(HOST_CLASS, null());
-                if !host.is_null() {
-                    PostMessageW(host, SHOW_EVENT, 0, 0);
-                }
-            }
             return Ok(None);
         }
         Ok(Some(instance))
@@ -150,11 +163,47 @@ impl Drop for Desktop {
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && message == WM_MBUTTONDOWN as usize {
-        HOST.with(|host| unsafe { PostMessageW(host.get(), SHOW_EVENT, 0, 0) });
+    if code == HC_ACTION as i32 {
+        let mouse = unsafe { &*(data as *const MSLLHOOKSTRUCT) };
+        match message as u32 {
+            WM_MBUTTONDOWN => post_to_host(SHOW_EVENT),
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_XBUTTONUP => {
+                let released = match message as u32 {
+                    WM_LBUTTONUP => VK_LBUTTON,
+                    WM_RBUTTONUP => VK_RBUTTON,
+                    _ if mouse.mouseData >> 16 == u32::from(XBUTTON1) => VK_XBUTTON1,
+                    _ => VK_XBUTTON2,
+                };
+                let popup = POPUP.get();
+                // The hook runs before Windows updates the state of the released button.
+                if !MOVING.get()
+                    && !popup.is_null()
+                    && unsafe { IsWindowVisible(popup) != 0 }
+                    && !mouse_button_held(Some(released))
+                {
+                    let mut bounds = RECT::default();
+                    if unsafe {
+                        GetWindowRect(popup, &mut bounds) != 0 && PtInRect(&bounds, mouse.pt) == 0
+                    } {
+                        post_to_host(OUTSIDE_RELEASE_EVENT);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     // Leave the original middle click available to the application under the cursor.
     unsafe { CallNextHookEx(null_mut(), code, message, data) }
+}
+
+fn post_to_host(message: u32) {
+    unsafe { PostMessageW(HOST.get(), message, 0, 0) };
+}
+
+fn mouse_button_held(except: Option<u16>) -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+        .into_iter()
+        .any(|key| Some(key) != except && unsafe { GetAsyncKeyState(i32::from(key)) < 0 })
 }
 
 unsafe extern "system" fn window_proc(
@@ -165,8 +214,8 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match message {
         SHOW_EVENT => send(Event::Show),
+        OUTSIDE_RELEASE_EVENT => send(Event::OutsideRelease),
         TRAY_EVENT => match lparam as u32 {
-            WM_LBUTTONUP => send(Event::Show),
             WM_CONTEXTMENU | WM_RBUTTONUP => tray_menu(hwnd),
             _ => {}
         },
@@ -223,8 +272,6 @@ fn tray_menu(hwnd: HWND) {
         if menu.is_null() {
             return;
         }
-        AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("打开秋启"));
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("退出"));
         let mut cursor = POINT::default();
         GetCursorPos(&mut cursor);
@@ -240,10 +287,8 @@ fn tray_menu(hwnd: HWND) {
         );
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
-        match selected as usize {
-            MENU_SHOW => send(Event::Show),
-            MENU_QUIT => send(Event::Quit),
-            _ => {}
+        if selected as usize == MENU_QUIT {
+            send(Event::Quit);
         }
     }
 }
@@ -256,10 +301,21 @@ pub fn hwnd(window: &gpui::Window) -> HWND {
     handle.hwnd.get() as HWND
 }
 
-pub fn configure_popup(hwnd: HWND) {
+pub fn configure_popup(hwnd: HWND, elevated: bool) -> Result<()> {
     let radius = DWMWCP_ROUND;
     let icon = app_icon();
     unsafe {
+        if SetWindowSubclass(hwnd, Some(popup_proc), 1, 0) == 0 {
+            return Err(io::Error::last_os_error()).context("无法监听启动器窗口");
+        }
+        POPUP.set(hwnd);
+        if elevated {
+            // Explorer can send legacy file drops across integrity levels.
+            for message in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA] {
+                ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, null_mut());
+            }
+            DragAcceptFiles(hwnd, 1);
+        }
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon as LPARAM);
         SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as LPARAM);
         DwmSetWindowAttribute(
@@ -269,10 +325,45 @@ pub fn configure_popup(hwnd: HWND) {
             size_of_val(&radius) as u32,
         );
     }
+    Ok(())
+}
+
+unsafe extern "system" fn popup_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    match message {
+        WM_ACTIVATE if wparam as u16 == WA_INACTIVE as u16 && !mouse_button_held(None) => {
+            send(Event::FocusLost);
+        }
+        WM_ENTERSIZEMOVE => MOVING.set(true),
+        WM_EXITSIZEMOVE => MOVING.set(false),
+        WM_DROPFILES => {
+            let paths = shell::receive_drop(wparam as HDROP);
+            if !paths.is_empty() {
+                send(Event::Dropped(paths));
+            }
+            return 0;
+        }
+        WM_NCDESTROY => {
+            POPUP.set(null_mut());
+            unsafe { RemoveWindowSubclass(hwnd, Some(popup_proc), id) };
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
 pub fn show_popup(hwnd: HWND) {
     unsafe {
+        if IsWindowVisible(hwnd) != 0 {
+            SetForegroundWindow(hwnd);
+            return;
+        }
         let mut cursor = POINT::default();
         GetCursorPos(&mut cursor);
         let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
@@ -316,6 +407,23 @@ pub fn hide_popup(hwnd: HWND) {
     unsafe { ShowWindow(hwnd, SW_HIDE) };
 }
 
+pub fn move_popup(hwnd: HWND) {
+    unsafe {
+        ReleaseCapture();
+        PostMessageW(hwnd, WM_SYSCOMMAND, (SC_MOVE | HTCAPTION) as WPARAM, 0);
+    }
+}
+
+pub fn popup_is_visible(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd) != 0 }
+}
+
+pub fn dismiss_unfocused(hwnd: HWND) {
+    if !mouse_button_held(None) && unsafe { GetForegroundWindow() != hwnd } {
+        hide_popup(hwnd);
+    }
+}
+
 pub fn launch(hwnd: HWND, path: &Path) -> Result<()> {
     if !path.is_file() {
         bail!("找不到文件，可能已移动或删除");
@@ -352,4 +460,21 @@ pub fn show_error(error: &anyhow::Error) {
 
 pub fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
+}
+
+pub fn wait_for_process(pid: u32) -> Result<()> {
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            return Ok(());
+        }
+        return Err(error).context("无法等待旧进程退出");
+    }
+    let waited = unsafe { WaitForSingleObject(handle, 30_000) };
+    unsafe { CloseHandle(handle) };
+    if waited != WAIT_OBJECT_0 {
+        bail!("旧进程未在预期时间内退出");
+    }
+    Ok(())
 }

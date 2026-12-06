@@ -18,6 +18,8 @@ pub struct Entry {
 #[derive(Default, Serialize, Deserialize)]
 struct Configuration {
     entries: Vec<Entry>,
+    #[serde(default)]
+    run_as_admin: bool,
 }
 
 pub struct Store {
@@ -58,6 +60,20 @@ impl Store {
         &self.config.entries
     }
 
+    pub fn run_as_admin(&self) -> bool {
+        self.config.run_as_admin
+    }
+
+    pub fn set_run_as_admin(&mut self, enabled: bool) -> Result<()> {
+        if self.config.run_as_admin == enabled {
+            return Ok(());
+        }
+        self.save(Configuration {
+            entries: self.config.entries.clone(),
+            run_as_admin: enabled,
+        })
+    }
+
     pub fn add(&mut self, paths: Vec<PathBuf>) -> Result<AddReport> {
         let mut report = AddReport::default();
         let mut entries = self.config.entries.clone();
@@ -92,7 +108,7 @@ impl Store {
             report.added += 1;
         }
         if report.added > 0 {
-            self.save(entries)?;
+            self.save_entries(entries)?;
         }
         Ok(report)
     }
@@ -100,11 +116,17 @@ impl Store {
     pub fn remove(&mut self, path: &Path) -> Result<()> {
         let mut entries = self.config.entries.clone();
         entries.retain(|entry| entry.path != path);
-        self.save(entries)
+        self.save_entries(entries)
     }
 
-    fn save(&mut self, entries: Vec<Entry>) -> Result<()> {
-        let config = Configuration { entries };
+    fn save_entries(&mut self, entries: Vec<Entry>) -> Result<()> {
+        self.save(Configuration {
+            entries,
+            run_as_admin: self.config.run_as_admin,
+        })
+    }
+
+    fn save(&mut self, config: Configuration) -> Result<()> {
         let parent = self.file.parent().context("启动列表没有父目录")?;
         fs::create_dir_all(parent).context("无法创建启动列表目录")?;
         let mut temp = tempfile::NamedTempFile::new_in(parent).context("无法创建临时配置文件")?;
@@ -124,7 +146,7 @@ pub fn extension(path: &Path) -> String {
         .to_ascii_uppercase()
 }
 
-fn same_path(left: &Path, right: &Path) -> bool {
+pub fn same_path(left: &Path, right: &Path) -> bool {
     let left: Vec<_> = left.as_os_str().encode_wide().collect();
     let right: Vec<_> = right.as_os_str().encode_wide().collect();
     unsafe {
@@ -150,7 +172,11 @@ mod tests {
         let config = directory.path().join("prefs").join("apps.json");
         fs::write(&path, b"")?;
         fs::write(&invalid, b"")?;
+        fs::create_dir(config.parent().unwrap())?;
+        fs::write(&config, br#"{"entries":[]}"#)?;
         let mut store = Store::load(config.clone())?;
+        assert!(!store.run_as_admin());
+        store.set_run_as_admin(true)?;
         let report = store.add(vec![path.clone(), path.with_extension("LNK"), invalid])?;
         assert_eq!(
             (report.added, report.duplicates, report.unsupported),
@@ -160,7 +186,9 @@ mod tests {
         let mut store = Store::load(config.clone())?;
         assert_eq!(store.entries()[0].name, "启动测试");
         store.remove(&path)?;
-        assert!(Store::load(config)?.entries().is_empty());
+        let store = Store::load(config)?;
+        assert!(store.entries().is_empty());
+        assert!(store.run_as_admin());
         assert!(path.is_file());
         Ok(())
     }
