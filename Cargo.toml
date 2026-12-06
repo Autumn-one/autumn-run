@@ -1,6 +1,6 @@
 [package]
 name = "autumn-run"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 
 [target.'cfg(windows)'.dependencies]
