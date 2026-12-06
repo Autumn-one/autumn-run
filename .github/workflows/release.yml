@@ -3,7 +3,7 @@ name: Release Windows
 on:
   push:
     tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v*'
 
 permissions:
   contents: write
@@ -35,6 +35,7 @@ jobs:
           $metadata = cargo +stable metadata --offline --locked --no-deps --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = ($metadata.packages | Where-Object name -eq 'autumn-run').version
+          if ($version -cnotmatch '^\d+\.\d+\.\d+$') { throw 'The update channel accepts stable versions only' }
           if ($env:GITHUB_REF_NAME -cne "v$version") { throw "Tag must match Cargo.toml version v$version" }
           $target = 'x86_64-pc-windows-msvc'
           cargo +stable test --offline --locked --target $target
