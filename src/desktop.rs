@@ -20,12 +20,15 @@ use windows_sys::{
         Graphics::{Dwm::*, Gdi::*},
         System::{
             LibraryLoader::GetModuleHandleW,
+            Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
             Threading::{CreateMutexExW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
         },
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+                GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+                ReleaseCapture, UnregisterHotKey, VK_ESCAPE, VK_F11, VK_LBUTTON, VK_RBUTTON,
+                VK_XBUTTON1, VK_XBUTTON2,
             },
             Shell::*,
             WindowsAndMessaging::*,
@@ -49,6 +52,9 @@ const OUTSIDE_RELEASE_EVENT: u32 = WM_APP + 3;
 const MENU_QUIT: usize = 1;
 const APP_ICON_RESOURCE: usize = 101;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
+const DISPLAY_TIMER: usize = 1;
+const WAKE_ESCAPE: i32 = 1;
+const WAKE_F11: i32 = 2;
 
 thread_local! {
     static HOST: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -56,6 +62,7 @@ thread_local! {
     static MOVING: Cell<bool> = const { Cell::new(false) };
     static EVENTS: RefCell<Option<Sender<Event>>> = const { RefCell::new(None) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    static NIGHT_DISPLAY: Cell<bool> = const { Cell::new(false) };
 }
 
 pub enum Event {
@@ -155,6 +162,7 @@ impl Desktop {
 impl Drop for Desktop {
     fn drop(&mut self) {
         tracing::debug!("unregistering tray icon and mouse hook");
+        stop_night_display(self.hwnd);
         HOST.set(null_mut());
         EVENTS.replace(None);
         unsafe {
@@ -232,6 +240,8 @@ unsafe extern "system" fn window_proc(
             y: lparam as i32,
         })),
         OUTSIDE_RELEASE_EVENT => send(Event::OutsideRelease),
+        WM_TIMER if wparam == DISPLAY_TIMER && NIGHT_DISPLAY.get() => set_display_power(false),
+        WM_HOTKEY if matches!(wparam as i32, WAKE_ESCAPE | WAKE_F11) => stop_night_display(hwnd),
         TRAY_EVENT => match lparam as u32 {
             WM_CONTEXTMENU | WM_RBUTTONUP => tray_menu(hwnd),
             _ => {}
@@ -624,20 +634,95 @@ pub fn dismiss_unfocused(hwnd: HWND) {
     }
 }
 
+pub fn set_display_power(on: bool) {
+    unsafe {
+        SendNotifyMessageW(
+            HWND_BROADCAST,
+            WM_SYSCOMMAND,
+            SC_MONITORPOWER as usize,
+            if on { -1 } else { 2 },
+        );
+    }
+}
+
+pub fn toggle_night_display(owner: HWND) -> Result<()> {
+    let host = HOST.get();
+    if NIGHT_DISPLAY.get() {
+        stop_night_display(host);
+        return Ok(());
+    }
+    if !confirm(
+        owner,
+        "开启夜间息屏？电脑会继续运行。按 Esc 或 Ctrl+Alt+Shift+F11 退出并点亮显示器。",
+    ) {
+        return Ok(());
+    }
+    unsafe {
+        let escape = RegisterHotKey(host, WAKE_ESCAPE, MOD_NOREPEAT, VK_ESCAPE.into()) != 0;
+        let f11 = RegisterHotKey(
+            host,
+            WAKE_F11,
+            MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+            VK_F11.into(),
+        ) != 0;
+        anyhow::ensure!(escape || f11, "退出夜间息屏的快捷键已被占用");
+        NIGHT_DISPLAY.set(true);
+        if SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) == 0
+            || SetTimer(host, DISPLAY_TIMER, 1000, None) == 0
+        {
+            stop_night_display(host);
+            bail!("Windows 无法启动夜间息屏");
+        }
+    }
+    Ok(())
+}
+
+fn stop_night_display(host: HWND) {
+    if NIGHT_DISPLAY.replace(false) {
+        unsafe {
+            KillTimer(host, DISPLAY_TIMER);
+            UnregisterHotKey(host, WAKE_ESCAPE);
+            UnregisterHotKey(host, WAKE_F11);
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+        set_display_power(true);
+    }
+}
+
 pub fn launch(hwnd: HWND, path: &Path) -> Result<()> {
-    let extension = crate::store::extension(path);
-    tracing::debug!(%extension, "asking Windows to open a launcher entry");
+    launch_program(hwnd, path, "", None)
+}
+
+pub fn launch_program(
+    hwnd: HWND,
+    path: &Path,
+    arguments: &str,
+    directory: Option<&Path>,
+) -> Result<()> {
     if !path.is_file() {
         bail!("找不到文件，可能已移动或删除");
     }
-    let file = wide(path.as_os_str());
-    let directory = path.parent().map(|dir| wide(dir.as_os_str()));
+    let directory = directory.or_else(|| path.parent());
+    shell_open(hwnd, path.as_os_str(), arguments, directory, false)
+}
+
+pub fn shell_open(
+    hwnd: HWND,
+    target: &OsStr,
+    arguments: &str,
+    directory: Option<&Path>,
+    elevated: bool,
+) -> Result<()> {
+    let file = wide(target);
+    let arguments = (!arguments.is_empty()).then(|| wide(OsStr::new(arguments)));
+    let directory = directory.map(|dir| wide(dir.as_os_str()));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
         hwnd,
-        lpVerb: w!("open"),
+        lpVerb: if elevated { w!("runas") } else { w!("open") },
         lpFile: file.as_ptr(),
+        lpParameters: arguments.as_ref().map_or(null(), |args| args.as_ptr()),
         lpDirectory: directory.as_ref().map_or(null(), |dir| dir.as_ptr()),
         nShow: SW_SHOWNORMAL,
         ..Default::default()
@@ -657,6 +742,31 @@ pub fn show_error(error: &anyhow::Error) {
             message.as_ptr(),
             w!("秋启"),
             MB_OK | MB_ICONERROR,
+        )
+    };
+}
+
+pub fn confirm(owner: HWND, message: &str) -> bool {
+    let message = wide(OsStr::new(message));
+    unsafe {
+        MessageBoxW(
+            owner,
+            message.as_ptr(),
+            w!("秋启"),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDYES
+    }
+}
+
+pub fn inform(owner: HWND, title: &str, message: &str) {
+    let title = wide(OsStr::new(title));
+    let message = wide(OsStr::new(message));
+    unsafe {
+        MessageBoxW(
+            owner,
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
         )
     };
 }

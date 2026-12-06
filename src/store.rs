@@ -9,15 +9,65 @@ use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 
+use crate::actions::{Action, LaunchMode, Program};
+
 pub fn data_dir() -> Result<PathBuf> {
     let local_data = env::var_os("LOCALAPPDATA").context("无法定位 Windows 本地应用数据目录")?;
     Ok(PathBuf::from(local_data).join("AutumnRun"))
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub name: String,
-    pub path: PathBuf,
+    #[serde(flatten)]
+    pub target: EntryTarget,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EntryTarget {
+    Action { action: Action },
+    Legacy { path: PathBuf },
+}
+
+impl Entry {
+    pub fn action(name: String, action: Action) -> Self {
+        Self {
+            name,
+            target: EntryTarget::Action { action },
+        }
+    }
+
+    pub fn path_for_icon(&self) -> Option<&Path> {
+        match &self.target {
+            EntryTarget::Legacy { path } => Some(path),
+            EntryTarget::Action { action } => action.path_for_icon(),
+        }
+    }
+
+    fn plain_program(&self) -> Option<&Path> {
+        match &self.target {
+            EntryTarget::Legacy { path } => Some(path),
+            EntryTarget::Action {
+                action:
+                    Action::Launch {
+                        program: Program::File(path),
+                        arguments,
+                        directory: None,
+                        matcher: None,
+                        mode: LaunchMode::Activate,
+                    },
+            } if arguments.is_empty() => Some(path),
+            _ => None,
+        }
+    }
+
+    fn same_target(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (self.plain_program(), other.plain_program()) {
+            return same_path(a, b);
+        }
+        self.target == other.target
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -147,7 +197,7 @@ impl Store {
 
     pub fn add(&mut self, paths: Vec<PathBuf>) -> Result<AddReport> {
         let mut report = AddReport::default();
-        let mut entries = self.config.entries.clone();
+        let mut entries = Vec::new();
         for path in paths {
             let Ok(path) = std::path::absolute(path) else {
                 report.unavailable += 1;
@@ -164,19 +214,31 @@ impl Store {
                 report.unavailable += 1;
                 continue;
             }
-            if entries.iter().any(|entry| same_path(&entry.path, &path)) {
-                report.duplicates += 1;
-                continue;
-            }
             let name = path
                 .file_stem()
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy();
             entries.push(Entry {
                 name: name.into_owned(),
-                path,
+                target: EntryTarget::Legacy { path },
             });
-            report.added += 1;
+        }
+        self.append(entries, report)
+    }
+
+    pub fn add_actions(&mut self, entries: Vec<Entry>) -> Result<AddReport> {
+        self.append(entries, AddReport::default())
+    }
+
+    fn append(&mut self, batch: Vec<Entry>, mut report: AddReport) -> Result<AddReport> {
+        let mut entries = self.config.entries.clone();
+        for candidate in batch {
+            if entries.iter().any(|entry| entry.same_target(&candidate)) {
+                report.duplicates += 1;
+            } else {
+                report.added += 1;
+                entries.push(candidate);
+            }
         }
         tracing::info!(
             added = report.added,
@@ -191,9 +253,10 @@ impl Store {
         Ok(report)
     }
 
-    pub fn remove(&mut self, path: &Path) -> Result<()> {
+    pub fn remove(&mut self, index: usize) -> Result<()> {
         let mut entries = self.config.entries.clone();
-        entries.retain(|entry| entry.path != path);
+        anyhow::ensure!(index < entries.len(), "该项目已移除");
+        entries.remove(index);
         self.save_entries("remove_entry", entries)
     }
 
@@ -305,7 +368,7 @@ mod tests {
 
         let mut store = Store::load(config.clone())?;
         assert_eq!(store.entries()[0].name, "启动测试");
-        store.remove(&path)?;
+        store.remove(0)?;
         let mut store = Store::load(config.clone())?;
         assert!(store.entries().is_empty());
         assert!(store.run_as_admin());
@@ -329,6 +392,50 @@ mod tests {
         fs::create_dir(&config)?;
         assert!(store.add(vec![path]).is_err());
         assert!(store.entries().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn typed_actions_and_legacy_launch_entries_share_the_saved_list() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config = directory.path().join("apps.json");
+        let program = directory.path().join("legacy.exe");
+        fs::write(&program, b"")?;
+        fs::write(
+            &config,
+            serde_json::to_vec(&serde_json::json!({
+                "entries": [{ "name": "旧项目", "path": program }]
+            }))?,
+        )?;
+        let mut store = Store::load(config.clone())?;
+        let duplicate = Entry::action(
+            "程序".into(),
+            Action::Launch {
+                program: Program::File(program.clone()),
+                arguments: String::new(),
+                directory: None,
+                matcher: None,
+                mode: LaunchMode::Activate,
+            },
+        );
+        let new = Entry::action(
+            "复制".into(),
+            Action::Copy {
+                source: crate::actions::CopySource::Text,
+                text: "中文\r\n第二行".into(),
+                feedback: true,
+            },
+        );
+        let report = store.add_actions(vec![duplicate, new.clone()])?;
+        assert_eq!((report.added, report.duplicates), (1, 1));
+        let mut reopened = Store::load(config.clone())?;
+        assert_eq!(
+            reopened.entries()[0].path_for_icon(),
+            Some(program.as_path())
+        );
+        assert_eq!(reopened.entries()[1], new);
+        reopened.remove(1)?;
+        assert_eq!(Store::load(config)?.entries().len(), 1);
         Ok(())
     }
 }

@@ -97,6 +97,15 @@ pub fn is_elevated() -> Result<bool> {
     token_is_elevated(&token)
 }
 
+pub fn process_is_elevated(pid: u32) -> Result<bool> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error()).context("无法访问目标程序");
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+    token_is_elevated(&open_token(process.as_raw_handle(), TOKEN_QUERY)?)
+}
+
 fn open_token(process: HANDLE, access: TOKEN_ACCESS_MASK) -> Result<OwnedHandle> {
     let mut token = null_mut();
     if unsafe { OpenProcessToken(process, access, &mut token) } == 0 {
@@ -177,7 +186,7 @@ pub fn restart(hwnd: HWND, elevated: bool, as_admin: bool) -> Result<()> {
                 return Err(io::Error::last_os_error()).context("未能以管理员权限重启秋启");
             }
         } else {
-            restart_through_explorer(&executable, &arguments).context("未能以普通权限重启秋启")?;
+            launch_as_standard_user(&executable, &arguments).context("未能以普通权限重启秋启")?;
         }
     }
     tracing::info!(as_admin, "launcher restart request accepted");
@@ -191,7 +200,7 @@ fn quoted_executable(executable: &Path) -> OsString {
     command
 }
 
-fn restart_through_explorer(executable: &Path, arguments: &str) -> Result<()> {
+pub fn launch_as_standard_user(executable: &Path, arguments: &str) -> Result<()> {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(GetShellWindow(), &mut pid) };
     ensure!(pid != 0, "找不到 Windows 桌面");

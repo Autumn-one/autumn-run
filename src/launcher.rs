@@ -15,11 +15,15 @@ use gpui::{
 use windows_sys::Win32::Foundation::POINT;
 
 use crate::{
+    action_dialog,
+    actions::{self, Action, LaunchMode, Outcome},
     desktop::{self, Desktop, Event, HEIGHT, WIDTH},
     running::{self, RunningWindow},
     shell, startup,
-    store::{AddReport, Entry, PopupAnchor, PopupPlacement, Store},
+    store::{AddReport, Entry, EntryTarget, PopupAnchor, PopupPlacement, Store},
+    system_actions::{self, SystemAction},
     update::{self, PreparedUpdate},
+    window_actions::WindowHistory,
 };
 
 const SURFACE: u32 = 0xFCFAF6;
@@ -124,10 +128,12 @@ pub fn start(
                         }
                         Event::FocusLost if !launcher.modal() => {
                             launcher.anchor_menu = None;
+                            launcher.mouse_mode = false;
                             desktop::dismiss_unfocused(desktop::hwnd(window));
                         }
                         Event::OutsideRelease if !launcher.modal() => {
                             launcher.anchor_menu = None;
+                            launcher.mouse_mode = false;
                             launcher.finish_offset_edit(window, cx);
                             desktop::hide_popup(desktop::hwnd(window), "outside mouse release");
                         }
@@ -180,6 +186,10 @@ struct Launcher {
     targets: HashMap<PathBuf, PathBuf>,
     windows: Vec<RunningWindow>,
     running_icons: HashMap<PathBuf, Option<Arc<RenderImage>>>,
+    source: Option<RunningWindow>,
+    last_explorer_folder: Option<PathBuf>,
+    window_history: WindowHistory,
+    mouse_mode: bool,
     page: Page,
     previous_tab: Page,
     managing: bool,
@@ -246,6 +256,10 @@ impl Launcher {
             targets: HashMap::new(),
             windows: Vec::new(),
             running_icons: HashMap::new(),
+            source: None,
+            last_explorer_folder: None,
+            window_history: WindowHistory::default(),
+            mouse_mode: false,
             page: Page::Common,
             previous_tab: Page::Common,
             managing: false,
@@ -336,9 +350,21 @@ impl Launcher {
         self.anchor_menu = None;
         self.finish_offset_edit(window, cx);
         let hwnd = desktop::hwnd(window);
-        if !self.store.reopen_at_cursor() && desktop::popup_is_visible(hwnd) {
-            desktop::hide_popup(hwnd, "middle click toggled visibility");
-            return;
+        if desktop::popup_is_visible(hwnd) {
+            if !self.store.reopen_at_cursor() {
+                self.mouse_mode = false;
+                desktop::hide_popup(hwnd, "middle click toggled visibility");
+                return;
+            }
+        } else {
+            self.source = running::foreground();
+            if let Some(source) = &self.source
+                && matches!(source.class.as_str(), "CabinetWClass" | "ExploreWClass")
+                && let Ok(window) = source.handle()
+                && let Ok(folder) = shell::explorer_folder(window)
+            {
+                self.last_explorer_folder = Some(folder);
+            }
         }
         self.refresh_running(cx);
         desktop::show_popup(hwnd, cursor, self.store.popup_placement());
@@ -352,15 +378,19 @@ impl Launcher {
         self.choosing = true;
         let owner = desktop::hwnd(window) as isize;
         cx.spawn(async move |this, cx| {
-            let selected = shell::choose_files(owner);
+            let selected = action_dialog::show(owner as _);
             let _ = this.update(cx, |this, cx| {
                 this.choosing = false;
                 match selected {
-                    Ok(paths) if !paths.is_empty() => this.add(paths, cx),
-                    Ok(_) => tracing::debug!("file chooser dismissed without a selection"),
+                    Ok(Some(entries)) => {
+                        let previous = this.store.entries().len();
+                        let result = this.store.add_actions(entries);
+                        this.finish_add(previous, result, cx);
+                    }
+                    Ok(None) => {}
                     Err(error) => {
-                        tracing::warn!(error = %error, "file chooser failed");
-                        this.status = Some((format!("无法打开文件选择器：{error}"), true))
+                        tracing::warn!(error = %error, "action editor failed");
+                        this.status = Some((format!("{error:#}"), true))
                     }
                 }
                 cx.notify();
@@ -371,7 +401,12 @@ impl Launcher {
 
     fn add(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let previous = self.store.entries().len();
-        self.status = Some(match self.store.add(paths) {
+        let result = self.store.add(paths);
+        self.finish_add(previous, result, cx);
+    }
+
+    fn finish_add(&mut self, previous: usize, result: Result<AddReport>, cx: &mut Context<Self>) {
+        self.status = Some(match result {
             Ok(report) => {
                 Self::load_entries(&self.store.entries()[previous..], cx);
                 if report.added > 0 {
@@ -388,10 +423,14 @@ impl Launcher {
     }
 
     fn load_entries(entries: &[Entry], cx: &mut Context<Self>) {
-        if entries.is_empty() {
+        let paths: Vec<_> = entries
+            .iter()
+            .filter_map(Entry::path_for_icon)
+            .map(Path::to_owned)
+            .collect();
+        if paths.is_empty() {
             return;
         }
-        let paths = entries.iter().map(|entry| entry.path.clone()).collect();
         let task = cx
             .background_executor()
             .spawn(async move { shell::load_entry_details(paths) });
@@ -403,7 +442,7 @@ impl Launcher {
                         .store
                         .entries()
                         .iter()
-                        .any(|entry| entry.path == detail.path)
+                        .any(|entry| entry.path_for_icon() == Some(&detail.path))
                     {
                         if let Some(icon) = detail.icon {
                             this.icons.insert(detail.path.clone(), icon);
@@ -471,31 +510,123 @@ impl Launcher {
         cx.notify();
     }
 
-    fn open_entry(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        // A window can open or close before the next refresh.
-        self.refresh_running(cx);
-        let target = shell::executable_target(path);
-        let running = target
-            .as_deref()
-            .and_then(|target| self.windows.iter().find(|window| window.matches(target)));
-        let hwnd = desktop::hwnd(window);
-        let result = match running {
-            Some(running) => running.activate(),
-            None => desktop::launch(hwnd, path),
+    fn open_entry(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal() {
+            return;
+        }
+        let Some(entry) = self.store.entries().get(index).cloned() else {
+            return;
         };
-        self.finish_open(result, window, cx);
+        if let EntryTarget::Action {
+            action: Action::System { operation },
+        } = &entry.target
+        {
+            if self.open_system_page(*operation, cx) {
+                return;
+            }
+            if operation.runs_in_background() {
+                self.execute_system_in_background(*operation, window, cx);
+                return;
+            }
+        }
+        self.choosing = true;
+        let owner = desktop::hwnd(window) as isize;
+        let source = self.source.clone();
+        let folder = self.last_explorer_folder.clone();
+        let elevated = self.elevated;
+        let mut history = std::mem::take(&mut self.window_history);
+        cx.spawn(async move |this, cx| {
+            let result = actions::execute(
+                entry.target,
+                owner as _,
+                source.as_ref(),
+                folder.as_deref(),
+                elevated,
+                &mut history,
+            );
+            if matches!(result, Ok(Outcome::Dismiss)) {
+                desktop::hide_popup(owner as _, "entry launched or activated");
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.choosing = false;
+                this.window_history = history;
+                match result {
+                    Ok(Outcome::Dismiss | Outcome::Stay) => {
+                        this.status = None;
+                        this.mouse_mode = false;
+                    }
+                    Ok(Outcome::Copied) => this.status = Some(("已复制到剪贴板".into(), false)),
+                    Err(error) => this.report_action_error(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_system_page(&mut self, operation: SystemAction, cx: &mut Context<Self>) -> bool {
+        match operation {
+            SystemAction::LauncherSettings => {
+                self.previous_tab = self.page;
+                self.page = Page::Settings;
+            }
+            SystemAction::RunningWindows => {
+                self.page = Page::Running;
+                self.refresh_running(cx);
+            }
+            SystemAction::Launcher => self.page = Page::Common,
+            SystemAction::MouseMode => {
+                self.mouse_mode = true;
+                self.status = Some(("用方向键移动鼠标 · Shift 加速 · Esc 退出".into(), false));
+                cx.notify();
+                return true;
+            }
+            _ => return false,
+        }
+        self.status = None;
+        self.managing = false;
+        cx.notify();
+        true
+    }
+
+    fn execute_system_in_background(
+        &mut self,
+        operation: SystemAction,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.choosing = true;
+        self.status = Some((format!("正在执行{}…", operation.label()), false));
+        cx.notify();
+        let source = self.source.clone();
+        let elevated = self.elevated;
+        let owner = desktop::hwnd(window) as isize;
+        let task = cx
+            .background_executor()
+            .spawn(async move { operation.execute(owner as _, source.as_ref(), None, elevated) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.choosing = false;
+                this.finish_open(result, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn report_action_error(&mut self, error: anyhow::Error) {
+        tracing::warn!(error = %format_args!("{error:#}"), "could not complete a launcher action");
+        self.status = Some((format!("{error:#}"), true));
     }
 
     fn finish_open(&mut self, result: Result<()>, window: &mut Window, cx: &mut Context<Self>) {
         match result {
             Ok(()) => {
                 self.status = None;
+                self.mouse_mode = false;
                 desktop::hide_popup(desktop::hwnd(window), "entry launched or activated");
             }
-            Err(error) => {
-                tracing::warn!(error = %format_args!("{error:#}"), "could not launch or activate an entry");
-                self.status = Some((format!("{error:#}"), true));
-            }
+            Err(error) => self.report_action_error(error),
         }
         cx.notify();
     }
@@ -629,7 +760,7 @@ impl Launcher {
     }
 
     fn common_grid(&self, cx: &Context<Self>) -> Div {
-        let add = app_tile("add", "添加软件".into(), None, "\u{E710}", false)
+        let add = app_tile("add", "添加项目".into(), None, "\u{E710}", false)
             .border_color(rgb(ACCENT_LINE))
             .bg(rgb(ACCENT_SURFACE))
             .on_click(cx.listener(Self::choose));
@@ -643,19 +774,41 @@ impl Launcher {
     }
 
     fn entry_tile(&self, index: usize, entry: &Entry, cx: &Context<Self>) -> gpui::Stateful<Div> {
-        let path = entry.path.clone();
-        let running = self
-            .targets
-            .get(&path)
-            .is_some_and(|target| self.windows.iter().any(|window| window.matches(target)));
+        let path = entry.path_for_icon();
+        let executable = path.and_then(|path| self.targets.get(path).map(PathBuf::as_path));
+        let (icon, running) = match &entry.target {
+            EntryTarget::Legacy { .. } => (
+                "\u{ECAA}",
+                executable
+                    .is_some_and(|target| self.windows.iter().any(|window| window.matches(target))),
+            ),
+            EntryTarget::Action { action } => {
+                let running = match action {
+                    Action::Launch {
+                        program,
+                        matcher,
+                        mode,
+                        ..
+                    } if *mode != LaunchMode::AlwaysLaunch => self.windows.iter().any(|window| {
+                        matcher.as_ref().map_or_else(
+                            || program.matches(window, executable),
+                            |matcher| matcher.matches(window),
+                        )
+                    }),
+                    _ => false,
+                };
+                (action.icon(), running)
+            }
+        };
         let tile = app_tile(
             ("app", index),
             entry.name.clone().into(),
-            self.icons.get(&path).cloned(),
-            "\u{ECAA}",
+            path.and_then(|path| self.icons.get(path)).cloned(),
+            icon,
             running,
         );
         if self.managing {
+            let path = path.map(Path::to_owned);
             tile.child(
                 square_button(("remove", index), "\u{E74D}", DANGER)
                     .absolute()
@@ -663,10 +816,18 @@ impl Launcher {
                     .top(px(3.0))
                     .size(px(22.0))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.status = Some(match this.store.remove(&path) {
+                        this.status = Some(match this.store.remove(index) {
                             Ok(()) => {
-                                this.icons.remove(&path);
-                                this.targets.remove(&path);
+                                if let Some(path) = &path
+                                    && !this
+                                        .store
+                                        .entries()
+                                        .iter()
+                                        .any(|entry| entry.path_for_icon() == Some(path))
+                                {
+                                    this.icons.remove(path);
+                                    this.targets.remove(path);
+                                }
                                 this.managing = !this.store.entries().is_empty();
                                 ("已移除启动项".into(), false)
                             }
@@ -677,7 +838,7 @@ impl Launcher {
             )
         } else {
             tile.on_click(cx.listener(move |this, _, window, cx| {
-                this.open_entry(&path, window, cx);
+                this.open_entry(index, window, cx);
             }))
         }
     }
@@ -1082,6 +1243,35 @@ impl Render for Launcher {
             .font_family("Microsoft YaHei UI")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.mouse_mode {
+                    let step = if event.keystroke.modifiers.shift {
+                        72
+                    } else {
+                        24
+                    };
+                    let movement = match event.keystroke.key.as_str() {
+                        "left" => Some((-step, 0)),
+                        "right" => Some((step, 0)),
+                        "up" => Some((0, -step)),
+                        "down" => Some((0, step)),
+                        "escape" => {
+                            this.mouse_mode = false;
+                            this.status = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        _ => None,
+                    };
+                    if let Some((x, y)) = movement {
+                        if let Err(error) = system_actions::move_cursor(x, y) {
+                            this.status = Some((format!("{error:#}"), true));
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 if event.keystroke.key == "escape" && !this.modal() {
                     if this.anchor_menu.take().is_some() {
                         cx.notify();
@@ -1141,6 +1331,7 @@ impl Render for Launcher {
                         square_button("hide", "\u{E711}", MUTED).on_click(cx.listener(
                             |this, _, window, cx| {
                                 this.anchor_menu = None;
+                                this.mouse_mode = false;
                                 this.finish_offset_edit(window, cx);
                                 desktop::hide_popup(desktop::hwnd(window), "hide button");
                             },

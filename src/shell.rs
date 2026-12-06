@@ -15,32 +15,46 @@ use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use windows::{
     Win32::{
-        Foundation::{ERROR_CANCELLED, HWND, POINTL},
+        Foundation::{ERROR_CANCELLED, HWND, POINTL, PROPERTYKEY},
         System::{
             Com::{
-                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-                CoTaskMemFree, CoUninitialize, DVASPECT_CONTENT, FORMATETC, IDataObject,
-                IPersistFile, STGM_READ, TYMED_HGLOBAL,
+                CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoCreateInstance,
+                CoInitializeEx, CoTaskMemFree, CoUninitialize, DVASPECT_CONTENT, FORMATETC,
+                IDataObject, IPersistFile, IServiceProvider, STGM_READ,
+                StructuredStorage::{PropVariantClear, PropVariantToStringAlloc},
+                TYMED_HGLOBAL,
             },
             Ole::{
                 CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget,
                 IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
             },
             SystemServices::MODIFIERKEYS_FLAGS,
+            Variant::VARIANT,
         },
         UI::Shell::{
-            Common::COMDLG_FILTERSPEC, DragFinish, DragQueryFileW, FOS_ALLOWMULTISELECT,
-            FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS, FileOpenDialog, HDROP,
-            IFileOpenDialog, IShellLinkW, SIGDN_FILESYSPATH, ShellLink,
+            AO_NONE, ApplicationActivationManager, BHID_EnumItems, CSIDL_DESKTOP,
+            Common::COMDLG_FILTERSPEC,
+            DragFinish, DragQueryFileW, FOLDERID_AppsFolder, FOS_ALLOWMULTISELECT,
+            FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NODEREFERENCELINKS, FOS_PICKFOLDERS,
+            FileOpenDialog, HDROP, IApplicationActivationManager, IEnumShellItems, IFileOpenDialog,
+            IFolderView, IPersistFolder2, IShellBrowser, IShellDispatch2, IShellFolderViewDual,
+            IShellItem, IShellItem2, IShellItemArray, IShellLinkW, IShellWindows, KF_FLAG_DEFAULT,
+            PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+            SHCreateItemFromIDList, SHCreateShellItemArrayFromDataObject, SHGetKnownFolderItem,
+            SID_STopLevelBrowser, SIGDN, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+            SIGDN_PARENTRELATIVEPARSING, SVGIO_BACKGROUND, SVGIO_SELECTION, SWC_DESKTOP,
+            SWFO_NEEDDISPATCH, ShellLink, ShellWindows,
         },
     },
-    core::{HRESULT, Interface, PCWSTR, Ref, Result, implement, w},
+    core::{BSTR, GUID, HRESULT, Interface, PCWSTR, PWSTR, Ref, Result, implement, w},
 };
 use windows_sys::Win32::{
     Graphics::Gdi::*,
     UI::{
         Shell::{SHFILEINFOW, SHGFI_ICON, SHGetFileInfoW},
-        WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx, HICON},
+        WindowsAndMessaging::{
+            DI_NORMAL, DestroyIcon, DrawIconEx, GA_ROOT, GetAncestor, HICON, IsWindowVisible,
+        },
     },
 };
 
@@ -80,20 +94,40 @@ fn shortcut_target(path: &Path) -> Result<PathBuf> {
     }
 }
 
-pub fn choose_files(owner: isize) -> Result<Vec<PathBuf>> {
+#[derive(Clone, Copy)]
+pub enum Picker {
+    Programs,
+    Executable,
+    File,
+    Folder,
+}
+
+pub fn choose_files(owner: isize, picker: Picker) -> Result<Vec<PathBuf>> {
     tracing::debug!("opening file chooser");
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetTitle(w!("添加到秋启"))?;
-        dialog.SetOkButtonLabel(w!("添加"))?;
-        dialog.SetOptions(
-            FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT | FOS_NODEREFERENCELINKS,
-        )?;
-        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-            pszName: w!("程序和快捷方式"),
-            pszSpec: w!("*.exe;*.lnk;*.url;*.bat;*.cmd;*.com;*.msc;*.appref-ms"),
-        }])?;
+        dialog.SetTitle(w!("选择要添加到秋启的项目"))?;
+        dialog.SetOkButtonLabel(w!("选择"))?;
+        let flags = FOS_FORCEFILESYSTEM | FOS_NODEREFERENCELINKS;
+        match picker {
+            Picker::Programs => {
+                dialog.SetOptions(flags | FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT)?;
+                dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                    pszName: w!("程序和快捷方式"),
+                    pszSpec: w!("*.exe;*.lnk;*.url;*.bat;*.cmd;*.com;*.msc;*.appref-ms"),
+                }])?;
+            }
+            Picker::Executable => {
+                dialog.SetOptions(flags | FOS_FILEMUSTEXIST)?;
+                dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                    pszName: w!("可执行文件"),
+                    pszSpec: w!("*.exe"),
+                }])?;
+            }
+            Picker::File => dialog.SetOptions(flags | FOS_FILEMUSTEXIST)?,
+            Picker::Folder => dialog.SetOptions(flags | FOS_PICKFOLDERS)?,
+        }
         if let Err(error) = dialog.Show(Some(HWND(owner as _))) {
             if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
                 return Ok(Vec::new());
@@ -103,13 +137,200 @@ pub fn choose_files(owner: isize) -> Result<Vec<PathBuf>> {
         let files = dialog.GetResults()?;
         let mut paths = Vec::new();
         for index in 0..files.GetCount()? {
-            let name = files.GetItemAt(index)?.GetDisplayName(SIGDN_FILESYSPATH)?;
-            paths.push(PathBuf::from(OsString::from_wide(name.as_wide())));
-            CoTaskMemFree(Some(name.0.cast()));
+            paths.push(PathBuf::from(item_name(
+                &files.GetItemAt(index)?,
+                SIGDN_FILESYSPATH,
+            )?));
         }
         tracing::debug!(files = paths.len(), "file chooser returned selected files");
         Ok(paths)
     }
+}
+
+const APP_ID_KEY: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
+};
+
+pub struct InstalledApp {
+    pub name: String,
+    pub id: String,
+}
+
+pub fn installed_apps() -> Result<Vec<InstalledApp>> {
+    let mut apps = Vec::new();
+    unsafe {
+        let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
+        let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+        loop {
+            let mut slot = [None];
+            items.Next(&mut slot, None)?;
+            let Some(item) = slot[0].take() else { break };
+            let id = item
+                .cast::<IShellItem2>()
+                .and_then(|item| item.GetString(&APP_ID_KEY).map(take_string))
+                .or_else(|_| item_name(&item, SIGDN_PARENTRELATIVEPARSING))
+                .map(|id| id.to_string_lossy().into_owned());
+            if let (Ok(id), Ok(name)) = (id, item_name(&item, SIGDN_NORMALDISPLAY))
+                && !id.is_empty()
+                && !id.contains(['\\', '/'])
+            {
+                apps.push(InstalledApp {
+                    name: name.to_string_lossy().into_owned(),
+                    id,
+                });
+            }
+        }
+    }
+    apps.sort_by_cached_key(|app| (app.name.to_lowercase(), app.id.to_ascii_lowercase()));
+    apps.dedup_by(|a, b| a.id.eq_ignore_ascii_case(&b.id));
+    Ok(apps)
+}
+
+fn take_string(text: PWSTR) -> OsString {
+    if text.is_null() {
+        return OsString::new();
+    }
+    unsafe {
+        let value = OsString::from_wide(text.as_wide());
+        CoTaskMemFree(Some(text.0.cast()));
+        value
+    }
+}
+
+fn item_name(item: &IShellItem, kind: SIGDN) -> Result<OsString> {
+    unsafe { item.GetDisplayName(kind).map(take_string) }
+}
+
+pub fn window_app_id(window: isize) -> Option<String> {
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(HWND(window as _)).ok()?;
+        let mut value = store.GetValue(&APP_ID_KEY).ok()?;
+        let text = PropVariantToStringAlloc(&value).ok().map(take_string);
+        let _ = PropVariantClear(&mut value);
+        text.map(|text| text.to_string_lossy().into_owned())
+            .filter(|text| !text.is_empty())
+    }
+}
+
+pub fn launch_app(
+    owner: windows_sys::Win32::Foundation::HWND,
+    id: &str,
+    arguments: &str,
+    elevated: bool,
+) -> anyhow::Result<()> {
+    tracing::debug!(app_id = id, "launching an installed app by app ID");
+    let target = format!("shell:AppsFolder\\{id}");
+    if elevated {
+        // Some packaged desktop apps exit immediately if activated at administrator integrity.
+        match open_app_from_explorer(&target, arguments) {
+            Ok(()) => return Ok(()),
+            Err(error) => tracing::debug!(%error, "could not launch the app through Explorer"),
+        }
+    }
+    let id_wide = desktop::wide(id.as_ref());
+    let arguments_wide = desktop::wide(arguments.as_ref());
+    let activated = unsafe {
+        CoCreateInstance::<_, IApplicationActivationManager>(
+            &ApplicationActivationManager,
+            None,
+            CLSCTX_LOCAL_SERVER,
+        )
+        .and_then(|manager| {
+            let _ = windows::Win32::System::Com::CoAllowSetForegroundWindow(&manager, None);
+            manager.ActivateApplication(
+                PCWSTR(id_wide.as_ptr()),
+                PCWSTR(arguments_wide.as_ptr()),
+                AO_NONE,
+            )
+        })
+    };
+    if activated.is_ok() {
+        return Ok(());
+    }
+    desktop::shell_open(owner, target.as_ref(), arguments, None, false)
+}
+
+fn open_app_from_explorer(target: &str, arguments: &str) -> Result<()> {
+    unsafe {
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+        let desktop = windows.FindWindowSW(
+            &VARIANT::from(CSIDL_DESKTOP as i32),
+            &VARIANT::default(),
+            SWC_DESKTOP,
+            &mut 0,
+            SWFO_NEEDDISPATCH,
+        )?;
+        let browser: IShellBrowser = desktop
+            .cast::<IServiceProvider>()?
+            .QueryService(&SID_STopLevelBrowser)?;
+        let view = browser.QueryActiveShellView()?;
+        let folder: IShellFolderViewDual = view.GetItemObject(SVGIO_BACKGROUND)?;
+        let explorer = folder.Application()?.cast::<IShellDispatch2>()?;
+        explorer.ShellExecute(
+            &BSTR::from(target),
+            &VARIANT::from(BSTR::from(arguments)),
+            &VARIANT::default(),
+            &VARIANT::from(BSTR::from("open")),
+            &VARIANT::from(1),
+        )
+    }
+}
+
+pub fn explorer_selection(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let view = explorer_view(hwnd)?;
+    let paths = unsafe {
+        let data: IDataObject = view.GetItemObject(SVGIO_SELECTION)?;
+        let selection: IShellItemArray = SHCreateShellItemArrayFromDataObject(&data)?;
+        (0..selection.GetCount()?)
+            .filter_map(|index| {
+                item_name(&selection.GetItemAt(index).ok()?, SIGDN_FILESYSPATH)
+                    .ok()
+                    .map(PathBuf::from)
+            })
+            .collect()
+    };
+    Ok(paths)
+}
+
+pub fn explorer_folder(hwnd: windows_sys::Win32::Foundation::HWND) -> anyhow::Result<PathBuf> {
+    let view = explorer_view(hwnd)?.cast::<IFolderView>()?;
+    unsafe {
+        let folder: IPersistFolder2 = view.GetFolder()?;
+        let pidl = folder.GetCurFolder()?;
+        let item = SHCreateItemFromIDList::<IShellItem>(pidl);
+        CoTaskMemFree(Some(pidl.cast()));
+        Ok(PathBuf::from(item_name(&item?, SIGDN_FILESYSPATH)?))
+    }
+}
+
+fn explorer_view(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+) -> anyhow::Result<windows::Win32::UI::Shell::IShellView> {
+    unsafe {
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+        for index in 0..windows.Count()? {
+            let Ok(browser) = windows
+                .Item(&VARIANT::from(index))
+                .and_then(|window| window.cast::<IServiceProvider>())
+                .and_then(|service| service.QueryService::<IShellBrowser>(&SID_STopLevelBrowser))
+            else {
+                continue;
+            };
+            if let Ok(window) = browser.GetWindow()
+                && (window.0 == hwnd || GetAncestor(window.0, GA_ROOT) == hwnd)
+                && let Ok(view) = browser.QueryActiveShellView()
+                && view
+                    .GetWindow()
+                    .is_ok_and(|window| IsWindowVisible(window.0) != 0)
+            {
+                return Ok(view);
+            }
+        }
+    }
+    anyhow::bail!("请先在资源管理器中选择文件或文件夹");
 }
 
 pub fn install_drop_target(

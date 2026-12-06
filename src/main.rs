@@ -1,6 +1,10 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod action_dialog;
+#[cfg(windows)]
+mod actions;
+#[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
 mod launcher;
@@ -15,7 +19,11 @@ mod startup;
 #[cfg(windows)]
 mod store;
 #[cfg(windows)]
+mod system_actions;
+#[cfg(windows)]
 mod update;
+#[cfg(windows)]
+mod window_actions;
 
 #[cfg(windows)]
 fn main() {
