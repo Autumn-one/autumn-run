@@ -35,15 +35,15 @@ const DANGER: u32 = 0xA33430;
 const RUNNING: u32 = 0x3F7958;
 const GRID_COLUMNS: usize = 4;
 const ANCHORS: [(PopupAnchor, &str); 10] = [
-    (PopupAnchor::Cursor, "跟随鼠标"),
+    (PopupAnchor::Cursor, "自动（鼠标附近）"),
     (PopupAnchor::TopLeft, "左上"),
-    (PopupAnchor::TopCenter, "上中"),
+    (PopupAnchor::TopCenter, "中上"),
     (PopupAnchor::TopRight, "右上"),
     (PopupAnchor::MiddleLeft, "左中"),
     (PopupAnchor::Center, "正中"),
     (PopupAnchor::MiddleRight, "右中"),
     (PopupAnchor::BottomLeft, "左下"),
-    (PopupAnchor::BottomCenter, "下中"),
+    (PopupAnchor::BottomCenter, "中下"),
     (PopupAnchor::BottomRight, "右下"),
 ];
 
@@ -971,7 +971,7 @@ impl Launcher {
                 if self.offset_draft.is_some() {
                     "回车保存，Esc 取消"
                 } else {
-                    "X 正值向右，Y 正值向下"
+                    "窗口基准点对准鼠标。X 正值向右，Y 正值向下"
                 },
             ))
     }

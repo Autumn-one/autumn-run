@@ -435,12 +435,11 @@ pub fn show_popup(hwnd: HWND, cursor: POINT, placement: PopupPlacement) {
         }
         // GPUI can apply Windows' suggested bounds during a monitor DPI change.
         let mut bounds = RECT::default();
-        if placement.anchor != PopupAnchor::Cursor
-            && GetWindowRect(hwnd, &mut bounds) != 0
+        if GetWindowRect(hwnd, &mut bounds) != 0
             && (bounds.left, bounds.top, bounds.right, bounds.bottom)
-                != (x, y, x + width, y + height)
+                != (x, y, x.saturating_add(width), y.saturating_add(height))
         {
-            tracing::debug!(actual_bounds = ?(bounds.left, bounds.top, bounds.right, bounds.bottom), "reapplying anchored bounds after the native window adjusted them");
+            tracing::debug!(actual_bounds = ?(bounds.left, bounds.top, bounds.right, bounds.bottom), "reapplying popup bounds after the native window adjusted them");
             if SetWindowPos(
                 hwnd,
                 null_mut(),
@@ -451,7 +450,7 @@ pub fn show_popup(hwnd: HWND, cursor: POINT, placement: PopupPlacement) {
                 SWP_NOACTIVATE | SWP_NOZORDER,
             ) == 0
             {
-                tracing::warn!(error = %io::Error::last_os_error(), "failed to reapply anchored bounds");
+                tracing::warn!(error = %io::Error::last_os_error(), "failed to reapply popup bounds");
             }
         }
         if GetWindowRect(hwnd, &mut bounds) != 0 {
@@ -473,34 +472,43 @@ fn popup_origin(
     gap: i32,
     placement: PopupPlacement,
 ) -> (i32, i32) {
-    let right = work.right - width;
-    let bottom = work.bottom - height;
-    let center_x = work.left + (right - work.left) / 2;
-    let center_y = work.top + (bottom - work.top) / 2;
-    let (x, y) = match placement.anchor {
+    let (anchor_x, anchor_y) = match placement.anchor {
         PopupAnchor::Cursor => {
+            let right = work.right - width;
+            let bottom = work.bottom - height;
             let y = if cursor.y + gap <= bottom {
                 cursor.y + gap
             } else {
                 cursor.y - gap - height
             };
-            (cursor.x + gap, y)
+            return (
+                (cursor.x + gap)
+                    .saturating_add(placement.horizontal_offset)
+                    .clamp(work.left, right),
+                y.saturating_add(placement.vertical_offset)
+                    .clamp(work.top, bottom),
+            );
         }
-        PopupAnchor::TopLeft => (work.left, work.top),
-        PopupAnchor::TopCenter => (center_x, work.top),
-        PopupAnchor::TopRight => (right, work.top),
-        PopupAnchor::MiddleLeft => (work.left, center_y),
-        PopupAnchor::Center => (center_x, center_y),
-        PopupAnchor::MiddleRight => (right, center_y),
-        PopupAnchor::BottomLeft => (work.left, bottom),
-        PopupAnchor::BottomCenter => (center_x, bottom),
-        PopupAnchor::BottomRight => (right, bottom),
+        PopupAnchor::TopLeft => (0, 0),
+        PopupAnchor::TopCenter => (width / 2, 0),
+        PopupAnchor::TopRight => (width, 0),
+        PopupAnchor::MiddleLeft => (0, height / 2),
+        PopupAnchor::Center => (width / 2, height / 2),
+        PopupAnchor::MiddleRight => (width, height / 2),
+        PopupAnchor::BottomLeft => (0, height),
+        PopupAnchor::BottomCenter => (width / 2, height),
+        PopupAnchor::BottomRight => (width, height),
     };
+    // Clamping an explicit anchor would detach that point from the mouse near the screen edge.
     (
-        x.saturating_add(placement.horizontal_offset)
-            .clamp(work.left, right),
-        y.saturating_add(placement.vertical_offset)
-            .clamp(work.top, bottom),
+        cursor
+            .x
+            .saturating_sub(anchor_x)
+            .saturating_add(placement.horizontal_offset),
+        cursor
+            .y
+            .saturating_sub(anchor_y)
+            .saturating_add(placement.vertical_offset),
     )
 }
 
@@ -516,56 +524,78 @@ mod popup_position_tests {
     };
 
     #[test]
-    fn aligns_all_nine_window_points_to_the_work_area() {
-        let cursor = POINT { x: -300, y: 500 };
-        for (anchor, x, y) in [
-            (PopupAnchor::TopLeft, -1280, 40),
-            (PopupAnchor::TopCenter, -912, 40),
-            (PopupAnchor::TopRight, -544, 40),
-            (PopupAnchor::MiddleLeft, -1280, 248),
-            (PopupAnchor::Center, -912, 248),
-            (PopupAnchor::MiddleRight, -544, 248),
-            (PopupAnchor::BottomLeft, -1280, 456),
-            (PopupAnchor::BottomCenter, -912, 456),
-            (PopupAnchor::BottomRight, -544, 456),
-        ] {
-            let placement = PopupPlacement {
-                anchor,
-                ..PopupPlacement::default()
-            };
-            assert_eq!(
-                popup_origin(WORK, cursor, WIDTH, HEIGHT, 12, placement),
-                (x, y)
-            );
+    fn aligns_each_window_point_to_both_mouse_positions() {
+        for cursor in [POINT { x: -625, y: 475 }, POINT { x: -1280, y: 40 }] {
+            for (anchor, point_x, point_y) in [
+                (PopupAnchor::TopLeft, 0, 0),
+                (PopupAnchor::TopCenter, 272, 0),
+                (PopupAnchor::TopRight, 544, 0),
+                (PopupAnchor::MiddleLeft, 0, 222),
+                (PopupAnchor::Center, 272, 222),
+                (PopupAnchor::MiddleRight, 544, 222),
+                (PopupAnchor::BottomLeft, 0, 444),
+                (PopupAnchor::BottomCenter, 272, 444),
+                (PopupAnchor::BottomRight, 544, 444),
+            ] {
+                let placement = PopupPlacement {
+                    anchor,
+                    ..PopupPlacement::default()
+                };
+                let (x, y) = popup_origin(WORK, cursor, WIDTH, HEIGHT, 12, placement);
+                assert_eq!(
+                    (x + point_x, y + point_y),
+                    (cursor.x, cursor.y),
+                    "{anchor:?}"
+                );
+            }
         }
     }
 
     #[test]
-    fn both_offsets_apply_independently_and_stop_at_the_edges() {
+    fn explicit_anchor_offsets_move_the_window_after_alignment() {
         let cursor = POINT { x: -1000, y: 800 };
-        let origin = |anchor, horizontal_offset, vertical_offset| {
+        let placement = PopupPlacement {
+            anchor: PopupAnchor::Center,
+            horizontal_offset: -24,
+            vertical_offset: 30,
+        };
+        assert_eq!(
+            popup_origin(WORK, cursor, WIDTH, HEIGHT, 12, placement),
+            (-1296, 608)
+        );
+        let placement = PopupPlacement {
+            horizontal_offset: 24,
+            vertical_offset: -30,
+            ..placement
+        };
+        assert_eq!(
+            popup_origin(WORK, cursor, WIDTH, HEIGHT, 12, placement),
+            (-1248, 548)
+        );
+    }
+
+    #[test]
+    fn automatic_placement_flips_above_the_pointer_and_stays_on_screen() {
+        let placement = PopupPlacement {
+            horizontal_offset: 24,
+            vertical_offset: -10,
+            ..PopupPlacement::default()
+        };
+        assert_eq!(
             popup_origin(
                 WORK,
-                cursor,
+                POINT { x: -1000, y: 800 },
                 WIDTH,
                 HEIGHT,
                 12,
-                PopupPlacement {
-                    anchor,
-                    horizontal_offset,
-                    vertical_offset,
-                },
-            )
-        };
-        assert_eq!(origin(PopupAnchor::Center, -24, 30), (-936, 278));
-        assert_eq!(origin(PopupAnchor::Center, 24, -30), (-888, 218));
-        assert_eq!(
-            origin(PopupAnchor::Center, i32::MIN, i32::MAX),
-            (-1280, 456)
+                placement
+            ),
+            (-964, 334)
         );
-        assert_eq!(origin(PopupAnchor::Center, i32::MAX, i32::MIN), (-544, 40));
-        assert_eq!(origin(PopupAnchor::Cursor, 0, 0), (-988, 344));
-        assert_eq!(origin(PopupAnchor::Cursor, 24, -10), (-964, 334));
+        assert_eq!(
+            popup_origin(WORK, POINT { x: -16, y: 880 }, WIDTH, HEIGHT, 12, placement),
+            (-544, 414)
+        );
     }
 }
 
