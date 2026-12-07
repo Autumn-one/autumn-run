@@ -434,6 +434,9 @@ unsafe extern "system" fn popup_proc(
         }
         WM_ENTERSIZEMOVE => MOVING.store(true, Ordering::Relaxed),
         WM_EXITSIZEMOVE => MOVING.store(false, Ordering::Relaxed),
+        WM_WINDOWPOSCHANGING if MOVING.load(Ordering::Relaxed) && lparam != 0 => {
+            constrain_popup_move(hwnd, unsafe { &mut *(lparam as *mut WINDOWPOS) });
+        }
         WM_DROPFILES => {
             let paths = shell::receive_drop(wparam as HDROP);
             if !paths.is_empty() {
@@ -451,19 +454,76 @@ unsafe extern "system" fn popup_proc(
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
+fn monitor_work_area(monitor: HMONITOR) -> io::Result<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.rcWork)
+}
+
+fn popup_size_in_work_area(work: RECT, width: i32, height: i32) -> (i32, i32) {
+    (
+        width.min(work.right - work.left),
+        height.min(work.bottom - work.top),
+    )
+}
+
+fn constrain_popup_move(hwnd: HWND, position: &mut WINDOWPOS) {
+    let unchanged_flags = position.flags & (SWP_NOMOVE | SWP_NOSIZE);
+    if unchanged_flags == (SWP_NOMOVE | SWP_NOSIZE) {
+        return;
+    }
+    let mut cursor = POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) } == 0 {
+        return;
+    }
+    // Follow the pointer across monitors even when the window is held at a shared edge.
+    let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+    let Ok(work) = monitor_work_area(monitor) else {
+        return;
+    };
+    let mut current = RECT::default();
+    if unchanged_flags != 0 && unsafe { GetWindowRect(hwnd, &mut current) } == 0 {
+        return;
+    }
+    let (x, y) = if position.flags & SWP_NOMOVE != 0 {
+        (current.left, current.top)
+    } else {
+        (position.x, position.y)
+    };
+    let (width, height) = if position.flags & SWP_NOSIZE != 0 {
+        (current.right - current.left, current.bottom - current.top)
+    } else {
+        (position.cx, position.cy)
+    };
+    let (fitted_width, fitted_height) = popup_size_in_work_area(work, width, height);
+    let (fitted_x, fitted_y) = clamp_popup_origin(work, x, y, fitted_width, fitted_height);
+    if (fitted_x, fitted_y) != (x, y) {
+        position.flags &= !SWP_NOMOVE;
+        (position.x, position.y) = (fitted_x, fitted_y);
+    }
+    if (fitted_width, fitted_height) != (width, height) {
+        position.flags &= !SWP_NOSIZE;
+        (position.cx, position.cy) = (fitted_width, fitted_height);
+    }
+}
+
 pub fn show_popup(hwnd: HWND, cursor: POINT, placement: PopupPlacement) {
     unsafe {
         let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
+        let work = match monitor_work_area(monitor) {
+            Ok(work) => work,
+            Err(error) => {
+                tracing::warn!(cursor_x = cursor.x, cursor_y = cursor.y, ?placement, %error, "monitor working area unavailable; showing at the current position");
+                ShowWindow(hwnd, SW_SHOW);
+                SetForegroundWindow(hwnd);
+                return;
+            }
         };
-        if GetMonitorInfoW(monitor, &mut info) == 0 {
-            tracing::warn!(cursor_x = cursor.x, cursor_y = cursor.y, ?placement, error = %io::Error::last_os_error(), "monitor working area unavailable; showing at the current position");
-            ShowWindow(hwnd, SW_SHOW);
-            SetForegroundWindow(hwnd);
-            return;
-        }
         let mut dpi = 96;
         let mut dpi_y = 96;
         let result = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
@@ -472,13 +532,12 @@ pub fn show_popup(hwnd: HWND, cursor: POINT, placement: PopupPlacement) {
             tracing::warn!(hresult = %format_args!("0x{:08x}", result as u32), "monitor DPI unavailable; using 96 DPI");
         }
         let scale = |size| (size * dpi as i32 + 48) / 96;
-        let width = scale(WIDTH).min(info.rcWork.right - info.rcWork.left);
-        let height = scale(HEIGHT).min(info.rcWork.bottom - info.rcWork.top);
-        let (x, y) = popup_origin(info.rcWork, cursor, width, height, scale(12), placement);
+        let (width, height) = popup_size_in_work_area(work, scale(WIDTH), scale(HEIGHT));
+        let (x, y) = popup_origin(work, cursor, width, height, scale(12), placement);
         tracing::debug!(
             cursor_x = cursor.x,
             cursor_y = cursor.y,
-            work_area = ?(info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom),
+            work_area = ?(work.left, work.top, work.right, work.bottom),
             dpi,
             ?placement,
             x, y, width, height,
@@ -535,43 +594,38 @@ fn popup_origin(
     gap: i32,
     placement: PopupPlacement,
 ) -> (i32, i32) {
-    let (anchor_x, anchor_y) = match placement.anchor {
+    let (x, y) = match placement.anchor {
         PopupAnchor::Cursor => {
-            let right = work.right - width;
-            let bottom = work.bottom - height;
-            let y = if cursor.y + gap <= bottom {
+            let y = if cursor.y + gap <= work.bottom - height {
                 cursor.y + gap
             } else {
                 cursor.y - gap - height
             };
-            return (
-                (cursor.x + gap)
-                    .saturating_add(placement.horizontal_offset)
-                    .clamp(work.left, right),
-                y.saturating_add(placement.vertical_offset)
-                    .clamp(work.top, bottom),
-            );
+            (cursor.x + gap, y)
         }
-        PopupAnchor::TopLeft => (0, 0),
-        PopupAnchor::TopCenter => (width / 2, 0),
-        PopupAnchor::TopRight => (width, 0),
-        PopupAnchor::MiddleLeft => (0, height / 2),
-        PopupAnchor::Center => (width / 2, height / 2),
-        PopupAnchor::MiddleRight => (width, height / 2),
-        PopupAnchor::BottomLeft => (0, height),
-        PopupAnchor::BottomCenter => (width / 2, height),
-        PopupAnchor::BottomRight => (width, height),
+        PopupAnchor::TopLeft => (cursor.x, cursor.y),
+        PopupAnchor::TopCenter => (cursor.x - width / 2, cursor.y),
+        PopupAnchor::TopRight => (cursor.x - width, cursor.y),
+        PopupAnchor::MiddleLeft => (cursor.x, cursor.y - height / 2),
+        PopupAnchor::Center => (cursor.x - width / 2, cursor.y - height / 2),
+        PopupAnchor::MiddleRight => (cursor.x - width, cursor.y - height / 2),
+        PopupAnchor::BottomLeft => (cursor.x, cursor.y - height),
+        PopupAnchor::BottomCenter => (cursor.x - width / 2, cursor.y - height),
+        PopupAnchor::BottomRight => (cursor.x - width, cursor.y - height),
     };
-    // Clamping an explicit anchor would detach that point from the mouse near the screen edge.
+    clamp_popup_origin(
+        work,
+        x.saturating_add(placement.horizontal_offset),
+        y.saturating_add(placement.vertical_offset),
+        width,
+        height,
+    )
+}
+
+fn clamp_popup_origin(work: RECT, x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
     (
-        cursor
-            .x
-            .saturating_sub(anchor_x)
-            .saturating_add(placement.horizontal_offset),
-        cursor
-            .y
-            .saturating_sub(anchor_y)
-            .saturating_add(placement.vertical_offset),
+        x.clamp(work.left, work.right - width),
+        y.clamp(work.top, work.bottom - height),
     )
 }
 
@@ -583,40 +637,64 @@ mod popup_position_tests {
         left: -1280,
         top: 40,
         right: 0,
-        bottom: 900,
+        bottom: 1000,
     };
+    const ANCHORS: [(PopupAnchor, i32, i32); 9] = [
+        (PopupAnchor::TopLeft, 0, 0),
+        (PopupAnchor::TopCenter, 272, 0),
+        (PopupAnchor::TopRight, 544, 0),
+        (PopupAnchor::MiddleLeft, 0, 222),
+        (PopupAnchor::Center, 272, 222),
+        (PopupAnchor::MiddleRight, 544, 222),
+        (PopupAnchor::BottomLeft, 0, 444),
+        (PopupAnchor::BottomCenter, 272, 444),
+        (PopupAnchor::BottomRight, 544, 444),
+    ];
 
     #[test]
-    fn aligns_each_window_point_to_both_mouse_positions() {
-        for cursor in [POINT { x: -625, y: 475 }, POINT { x: -1280, y: 40 }] {
-            for (anchor, point_x, point_y) in [
-                (PopupAnchor::TopLeft, 0, 0),
-                (PopupAnchor::TopCenter, 272, 0),
-                (PopupAnchor::TopRight, 544, 0),
-                (PopupAnchor::MiddleLeft, 0, 222),
-                (PopupAnchor::Center, 272, 222),
-                (PopupAnchor::MiddleRight, 544, 222),
-                (PopupAnchor::BottomLeft, 0, 444),
-                (PopupAnchor::BottomCenter, 272, 444),
-                (PopupAnchor::BottomRight, 544, 444),
-            ] {
-                let placement = PopupPlacement {
-                    anchor,
-                    ..PopupPlacement::default()
-                };
-                let (x, y) = popup_origin(WORK, cursor, WIDTH, HEIGHT, 12, placement);
-                assert_eq!(
-                    (x + point_x, y + point_y),
-                    (cursor.x, cursor.y),
-                    "{anchor:?}"
-                );
+    fn aligns_each_window_point_to_the_mouse_when_it_fits() {
+        let cursor = POINT {
+            x: (WORK.left + WORK.right) / 2,
+            y: (WORK.top + WORK.bottom) / 2,
+        };
+        for (anchor, point_x, point_y) in ANCHORS {
+            let placement = PopupPlacement {
+                anchor,
+                ..PopupPlacement::default()
+            };
+            let (x, y) = popup_origin(WORK, cursor, WIDTH, HEIGHT, 12, placement);
+            assert_eq!(
+                (x + point_x, y + point_y),
+                (cursor.x, cursor.y),
+                "{anchor:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fits_each_anchor_at_all_four_work_area_corners() {
+        for (anchor, _, _) in ANCHORS {
+            let placement = PopupPlacement {
+                anchor,
+                ..PopupPlacement::default()
+            };
+            for mouse_x in [WORK.left, WORK.right - 1] {
+                for mouse_y in [WORK.top, WORK.bottom - 1] {
+                    let cursor = POINT {
+                        x: mouse_x,
+                        y: mouse_y,
+                    };
+                    let (x, y) = popup_origin(WORK, cursor, WIDTH, HEIGHT, 12, placement);
+                    assert!((WORK.left..=WORK.right - WIDTH).contains(&x), "{anchor:?}");
+                    assert!((WORK.top..=WORK.bottom - HEIGHT).contains(&y), "{anchor:?}");
+                }
             }
         }
     }
 
     #[test]
     fn explicit_anchor_offsets_move_the_window_after_alignment() {
-        let cursor = POINT { x: -1000, y: 800 };
+        let cursor = POINT { x: -850, y: 500 };
         let placement = PopupPlacement {
             anchor: PopupAnchor::Center,
             horizontal_offset: -24,
@@ -624,7 +702,7 @@ mod popup_position_tests {
         };
         assert_eq!(
             popup_origin(WORK, cursor, WIDTH, HEIGHT, 12, placement),
-            (-1296, 608)
+            (-1146, 308)
         );
         let placement = PopupPlacement {
             horizontal_offset: 24,
@@ -633,7 +711,31 @@ mod popup_position_tests {
         };
         assert_eq!(
             popup_origin(WORK, cursor, WIDTH, HEIGHT, 12, placement),
-            (-1248, 548)
+            (-1098, 248)
+        );
+    }
+
+    #[test]
+    fn clamps_the_final_position_after_applying_offsets() {
+        let cursor = POINT { x: -1250, y: 850 };
+        let placement = PopupPlacement {
+            anchor: PopupAnchor::Center,
+            horizontal_offset: 280,
+            vertical_offset: -230,
+        };
+        assert_eq!(
+            popup_origin(WORK, cursor, WIDTH, HEIGHT, 12, placement),
+            (-1242, 398)
+        );
+
+        let placement = PopupPlacement {
+            horizontal_offset: i32::MIN,
+            vertical_offset: i32::MAX,
+            ..placement
+        };
+        assert_eq!(
+            popup_origin(WORK, cursor, WIDTH, HEIGHT, 12, placement),
+            (WORK.left, WORK.bottom - HEIGHT)
         );
     }
 

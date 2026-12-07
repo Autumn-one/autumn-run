@@ -1134,7 +1134,7 @@ impl Launcher {
                 if self.offset_draft.is_some() {
                     "回车保存，Esc 取消"
                 } else {
-                    "窗口基准点对准鼠标。X 正值向右，Y 正值向下"
+                    "靠近屏幕边缘时，面板会向内调整。X 正值向右，Y 正值向下"
                 },
             ))
     }
