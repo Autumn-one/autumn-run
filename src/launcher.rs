@@ -139,9 +139,10 @@ pub fn start(
                         }
                         Event::Dropped(paths) if !launcher.restarting => launcher.add(paths, cx),
                         Event::MiddleClick(_) => {
-                            tracing::debug!("ignored middle click during a modal operation")
+                            tracing::debug!("ignored middle click during a modal operation");
+                            return;
                         }
-                        _ => {}
+                        _ => return,
                     }
                     cx.notify();
                 })
@@ -159,6 +160,7 @@ pub fn start(
                 .update(cx, |launcher, window, cx| {
                     if desktop::popup_is_visible(desktop::hwnd(window))
                         && launcher.page != Page::Settings
+                        && !launcher.modal()
                     {
                         launcher.refresh_running(cx);
                     }

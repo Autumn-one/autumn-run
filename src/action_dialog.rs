@@ -1,6 +1,5 @@
 use std::{
     cell::RefCell,
-    collections::HashMap,
     io,
     path::{Path, PathBuf},
 };
@@ -8,10 +7,15 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use windows::{Win32::System::SystemServices::SS_CENTERIMAGE, core::w};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, RECT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::InvalidateRect,
     System::LibraryLoader::GetModuleHandleW,
-    UI::{Controls::*, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*},
+    UI::{
+        Controls::*,
+        Input::KeyboardAndMouse::SetFocus,
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::*,
+    },
 };
 
 mod style;
@@ -38,14 +42,15 @@ const WIDTH: i16 = 396;
 const HEIGHT: i16 = 224;
 const RAIL_WIDTH: i16 = 106;
 const FOOTER_TOP: i16 = 190;
-const LABEL_X: i16 = 120;
-const FIELD_X: i16 = 177;
-const FORM_END: i16 = WIDTH - 14;
+const LABEL_X: i16 = 120 - RAIL_WIDTH;
+const FIELD_X: i16 = 177 - RAIL_WIDTH;
+const FORM_END: i16 = WIDTH - RAIL_WIDTH - 14;
 const FIELD_WIDTH: i16 = FORM_END - FIELD_X;
 const FIELD_HEIGHT: i16 = 17;
 const MATCH_WIDTH: i16 = 104;
 const MATCH_MENU_HEIGHT: i16 = 115;
 const TAB_FIRST: i32 = 300;
+const PAGE_FIRST: i32 = 400;
 const DWLP_USER: i32 = (size_of::<isize>() + size_of::<DLGPROC>()) as i32;
 const NAME: i32 = 101;
 const VALUE: i32 = 102;
@@ -88,20 +93,19 @@ impl Choice {
 }
 
 #[derive(Default)]
-struct Draft {
-    texts: HashMap<i32, String>,
-    selections: HashMap<i32, usize>,
-    checked: Option<bool>,
+struct Editor {
+    active: usize,
+    pages: [PageView; TABS.len()],
+    choices: Vec<Choice>,
+    result: Option<Vec<Entry>>,
+    initialization_error: Option<anyhow::Error>,
 }
 
 #[derive(Default)]
-struct Editor {
-    active: usize,
-    drafts: [Draft; TABS.len()],
-    controls: Vec<HWND>,
+struct PageView {
+    hwnd: HWND,
+    initialized: bool,
     conditional: Vec<(HWND, i32)>,
-    choices: Vec<Choice>,
-    result: Option<Vec<Entry>>,
 }
 
 pub fn show(owner: HWND) -> Result<Option<Vec<Entry>>> {
@@ -121,7 +125,8 @@ pub fn show(owner: HWND) -> Result<Option<Vec<Entry>>> {
         Some(editor_proc),
         &state,
     )?;
-    Ok(state.into_inner().result)
+    let state = state.into_inner();
+    state.initialization_error.map_or(Ok(state.result), Err)
 }
 
 fn modal<T>(
@@ -206,9 +211,16 @@ unsafe extern "system" fn editor_proc(
             style::init_frame(hwnd);
             for (index, title) in TABS.iter().enumerate() {
                 let bounds = (8, 13 + index as i16 * 25, RAIL_WIDTH - 16, 21);
-                button(hwnd, TAB_FIRST + index as i32, title, bounds);
+                let tab = button(hwnd, TAB_FIRST + index as i32, title, bounds);
+                if index != 0 {
+                    set_tab_stop(tab, false);
+                }
             }
-            state.render_page(hwnd);
+            if let Err(error) = state.initialize_pages(hwnd) {
+                state.initialization_error = Some(error);
+                unsafe { EndDialog(hwnd, 0) };
+                return 1;
+            }
             create(
                 hwnd,
                 w!("STATIC").as_ptr(),
@@ -221,8 +233,7 @@ unsafe extern "system" fn editor_proc(
             button(hwnd, IDCANCEL, "取消", (266, FOOTER_TOP + 8, 51, 18));
             button(hwnd, IDOK, "添加", (325, FOOTER_TOP + 8, 57, 18));
             send(hwnd, DM_SETDEFID, IDOK as usize, 0);
-            state.update_tabs(hwnd);
-            unsafe { SetFocus(control(hwnd, VALUE)) };
+            unsafe { SetFocus(control(state.page().hwnd, VALUE)) };
             return 0;
         }
         WM_CLOSE => {
@@ -235,7 +246,7 @@ unsafe extern "system" fn editor_proc(
             if id == IDCANCEL {
                 unsafe { EndDialog(hwnd, 0) };
             } else if id == IDOK {
-                match state.build(hwnd) {
+                match state.build(state.page().hwnd) {
                     Ok(entries) => {
                         state.result = Some(entries);
                         unsafe { EndDialog(hwnd, 1) };
@@ -245,26 +256,20 @@ unsafe extern "system" fn editor_proc(
             } else if let Some(next) = tab_index(id)
                 && notification == BN_CLICKED
             {
-                if next != state.active {
-                    state.capture(hwnd);
-                    state.active = next;
-                    state.render_page(hwnd);
-                    state.update_tabs(hwnd);
-                    set_text(hwnd, MESSAGE, "");
-                }
+                state.switch_page(hwnd, next);
             } else if matches!(id, BROWSE_FILE..=BROWSE_WORKDIR) && notification == BN_CLICKED {
                 match state.browse(hwnd, id) {
                     Ok(()) => set_text(hwnd, MESSAGE, ""),
                     Err(error) => set_text(hwnd, MESSAGE, &format!("{error:#}")),
                 }
             } else if notification == CBN_SELCHANGE {
-                state.update_visibility(hwnd);
+                state.page().update_visibility(state.active);
                 set_text(hwnd, MESSAGE, "");
             } else if id == HOTKEY
                 && notification == EN_CHANGE
-                && let Some(shortcut) = recorded_shortcut(hwnd)
+                && let Some(shortcut) = recorded_shortcut(state.page().hwnd)
             {
-                set_text(hwnd, VALUE, &shortcut);
+                set_text(state.page().hwnd, VALUE, &shortcut);
             }
         }
         _ => return 0,
@@ -273,275 +278,56 @@ unsafe extern "system" fn editor_proc(
 }
 
 impl Editor {
-    fn capture(&mut self, hwnd: HWND) {
-        let draft = &mut self.drafts[self.active];
-        for id in [NAME, VALUE, MATCH_VALUE, ARGUMENTS, DIRECTORY, EXTRA] {
-            if !control(hwnd, id).is_null() {
-                draft.texts.insert(id, text(hwnd, id));
-            }
-        }
-        for id in [OPTION, MATCH] {
-            if !control(hwnd, id).is_null() {
-                draft.selections.insert(id, selection(hwnd, id));
-            }
-        }
-        if !control(hwnd, CHECK).is_null() {
-            draft.checked = Some(checked(hwnd, CHECK));
-        }
-    }
-
-    fn render_page(&mut self, hwnd: HWND) {
-        for window in self.controls.drain(..) {
-            unsafe { DestroyWindow(window) };
-        }
-        self.conditional.clear();
-        let mut page = Page {
-            owner: hwnd,
-            draft: &self.drafts[self.active],
-            controls: &mut self.controls,
-            conditional: &mut self.conditional,
-            group: 0,
-        };
-        match self.active {
-            0 => {
-                page.edit(VALUE, "程序或应用 ID", 14, "", false);
-                cue(hwnd, VALUE, "输入程序路径或应用 ID");
-                page.button(BROWSE_FILE, "浏览程序…", (FIELD_X, 36, 59, 17));
-                page.button(BROWSE_APPS, "已安装应用…", (FIELD_X + 65, 36, 65, 17));
-                page.button(BROWSE_RUNNING, "运行中窗口…", (FIELD_X + 136, 36, 69, 17));
-                page.combo(
-                    OPTION,
-                    "已运行时",
-                    59,
-                    ["激活匹配的窗口", "始终启动程序", "向匹配窗口发送唤醒快捷键"],
-                );
-                page.group = 1;
-                page.window_match(80, "自动识别程序");
-                page.group = 0;
-                page.edit(ARGUMENTS, "启动参数", 101, "", false);
-                page.path_field(DIRECTORY, "工作目录", 122, BROWSE_WORKDIR);
-                page.group = 2;
-                page.edit(EXTRA, "唤醒快捷键", 143, "", false);
-                cue(hwnd, EXTRA, "例如 Ctrl+Shift+Space");
-            }
-            1 => {
-                page.combo(OPTION, "打开类型", 14, ["文件或文件夹", "网址"]);
-                page.label(INPUT_LABEL, "路径", 37);
-                page.edit_field(VALUE, (FIELD_X, 37, FIELD_WIDTH, FIELD_HEIGHT), "", false);
-                page.group = 1;
-                page.button(BROWSE_FILE, "浏览文件…", (FIELD_X, 60, 64, 17));
-                page.button(BROWSE_FOLDER, "浏览文件夹…", (FIELD_X + 70, 60, 74, 17));
-                page.group = 2;
-                page.combo(
-                    MATCH,
-                    "浏览器",
-                    60,
-                    ["默认浏览器", "打开秋启前的浏览器", "指定浏览器"],
-                );
-                page.group = 3;
-                page.path_field(EXTRA, "浏览器路径", 83, BROWSE_BROWSER);
-            }
-            2 => {
-                page.edit(VALUE, "按键序列", 14, "", false);
-                cue(hwnd, VALUE, "例如 Ctrl+K, Ctrl+C");
-                page.help("用逗号分隔多组按键。", 34);
-                page.label(0, "录制一组", 56);
-                let hotkey = create(
-                    hwnd,
-                    w!("msctls_hotkey32").as_ptr(),
-                    "",
-                    HOTKEY,
-                    (FIELD_X, 56, 112, FIELD_HEIGHT),
-                    WS_TABSTOP | WS_BORDER,
-                    0,
-                );
-                style::field(hotkey, false);
-                page.add(hotkey);
-                page.window_match(81, "打开秋启前的窗口");
-            }
-            3 => {
-                page.combo(
-                    OPTION,
-                    "功能",
-                    14,
-                    SystemAction::OPTIONS
-                        .iter()
-                        .map(|(_, name)| *name)
-                        .chain(["显示反馈"]),
-                );
-                page.group = 1;
-                page.edit(VALUE, "提示内容", 39, "", true);
-                page.group = 2;
-                page.help("执行前会询问确认。", 39);
-            }
-            4 => {
-                page.combo(
-                    OPTION,
-                    "操作",
-                    14,
-                    WindowAction::OPTIONS.iter().map(|(_, name)| *name),
-                );
-                page.group = 1;
-                page.window_match(38, "打开秋启前的窗口");
-                page.group = 2;
-                page.label(0, "占十分之几", 64);
-                page.edit_field(EXTRA, (FIELD_X, 64, 64, FIELD_HEIGHT), "5", false);
-                page.help("输入 1 到 9。例如 4 表示屏幕宽度的 40%。", 85);
-            }
-            5 => {
-                page.combo(
-                    OPTION,
-                    "复制类型",
-                    14,
-                    CopySource::OPTIONS.map(|(_, label)| label),
-                );
-                page.group = 1;
-                page.edit(VALUE, "复制内容", 39, "", true);
-                page.group = 2;
-                page.help("先在资源管理器中选中文件，再打开秋启。", 39);
-                page.group = 0;
-                page.add(button_with_style(
-                    hwnd,
-                    CHECK,
-                    "复制后显示提示",
-                    (FIELD_X, 127, FIELD_WIDTH, 17),
-                    BS_AUTOCHECKBOX as u32,
-                ));
-                send(
-                    control(hwnd, CHECK),
-                    BM_SETCHECK,
-                    if page.draft.checked.unwrap_or(true) {
-                        BST_CHECKED
-                    } else {
-                        BST_UNCHECKED
-                    } as usize,
-                    0,
-                );
-            }
-            _ => unreachable!(),
-        }
-        page.group = 0;
-        page.edit(NAME, "项目名称", 164, "", false);
-        cue(hwnd, NAME, "留空自动命名");
-        self.update_visibility(hwnd);
-        for id in [IDCANCEL, IDOK] {
-            let button = control(hwnd, id);
-            if !button.is_null() {
-                unsafe {
-                    SetWindowPos(
-                        button,
-                        HWND_BOTTOM,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                }
-            }
-        }
-        unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
-    }
-
-    fn update_tabs(&self, hwnd: HWND) {
-        for index in 0..TABS.len() {
-            let button = control(hwnd, TAB_FIRST + index as i32);
-            unsafe {
-                let flags = GetWindowLongPtrW(button, GWL_STYLE) as u32;
-                let flags = if index == self.active {
-                    flags | WS_TABSTOP
-                } else {
-                    flags & !WS_TABSTOP
-                };
-                SetWindowLongPtrW(button, GWL_STYLE, flags as isize);
-                InvalidateRect(button, std::ptr::null(), 1);
-            }
-        }
-    }
-
-    fn update_visibility(&self, hwnd: HWND) {
-        let option = selection(hwnd, OPTION);
-        let matcher = selection(hwnd, MATCH);
-        for &(control, group) in &self.conditional {
-            let visible = match (self.active, group) {
-                (0, 1) => option != 1,
-                (0, 2) => option == 2,
-                (1, 1) => option == 0,
-                (1, 2) => option == 1,
-                (1, 3) => option == 1 && matcher == 2,
-                (3, 1) => option == SystemAction::OPTIONS.len(),
-                (3, 2) => SystemAction::OPTIONS
-                    .get(option)
-                    .is_some_and(|&(operation, _)| {
-                        matches!(
-                            operation,
-                            SystemAction::Shutdown
-                                | SystemAction::Restart
-                                | SystemAction::LogOff
-                                | SystemAction::RestartStandard
-                                | SystemAction::RestartAdministrator
-                                | SystemAction::NightDisplay
-                        )
-                    }),
-                (4, 1) => WindowAction::OPTIONS[option].0.has_target(),
-                (4, 2) => WindowAction::OPTIONS[option].0.uses_ratio(),
-                (5, 1) => option == 0,
-                (5, 2) => option >= 2,
-                _ => true,
-            };
-            unsafe { ShowWindow(control, if visible { SW_SHOW } else { SW_HIDE }) };
-        }
-        if self.active == 1 {
-            let url = option == 1;
-            set_text(hwnd, INPUT_LABEL, if url { "网址" } else { "路径" });
-            cue(
-                hwnd,
-                VALUE,
-                if url {
-                    "https://example.com"
-                } else {
-                    "输入文件或文件夹路径"
-                },
+    fn initialize_pages(&mut self, dialog: HWND) -> Result<()> {
+        for (index, page) in self.pages.iter_mut().enumerate() {
+            page.hwnd = create(
+                dialog,
+                w!("STATIC").as_ptr(),
+                "",
+                PAGE_FIRST + index as i32,
+                (RAIL_WIDTH, 0, WIDTH - RAIL_WIDTH, FOOTER_TOP),
+                WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                WS_EX_CONTROLPARENT,
             );
-        }
-        let value = control(hwnd, MATCH_VALUE);
-        if !value.is_null() {
-            let combo = control(hwnd, MATCH);
-            let expanded = matcher == 0;
-            let width = if expanded { FIELD_WIDTH } else { MATCH_WIDTH };
-            let bounds = dialog_rect(hwnd, (0, 0, width, MATCH_MENU_HEIGHT));
+            ensure!(!page.hwnd.is_null(), "无法创建动作表单");
             unsafe {
-                let visible = GetWindowLongPtrW(combo, GWL_STYLE) as u32 & WS_VISIBLE != 0;
-                ShowWindow(
-                    value,
-                    if visible && !expanded {
-                        SW_SHOW
-                    } else {
-                        SW_HIDE
-                    },
+                ShowWindow(page.hwnd, SW_HIDE);
+                ensure!(
+                    SetWindowSubclass(page.hwnd, Some(page_proc), 1, dialog as usize) != 0,
+                    "无法初始化动作表单"
                 );
-                SetWindowPos(
-                    combo,
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    bounds.right,
-                    bounds.bottom,
-                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                InvalidateRect(hwnd, std::ptr::null(), 1);
-            };
+            }
         }
+        self.pages[0].show(0);
+        Ok(())
+    }
+
+    fn page(&self) -> &PageView {
+        &self.pages[self.active]
+    }
+
+    fn switch_page(&mut self, dialog: HWND, next: usize) {
+        let previous = self.active;
+        if previous == next {
+            return;
+        }
+        unsafe { ShowWindow(self.pages[previous].hwnd, SW_HIDE) };
+        self.active = next;
+        self.pages[next].show(next);
+        set_tab_stop(control(dialog, TAB_FIRST + previous as i32), false);
+        set_tab_stop(control(dialog, TAB_FIRST + next as i32), true);
+        set_text(dialog, MESSAGE, "");
     }
 
     fn browse(&mut self, hwnd: HWND, id: i32) -> Result<()> {
+        let page = self.page().hwnd;
         match (self.active, id) {
             (0, BROWSE_FILE) => {
                 let choices = shell::choose_files(hwnd as isize, shell::Picker::Programs)?
                     .into_iter()
                     .map(file_choice)
                     .collect();
-                self.set_choices(hwnd, choices);
+                self.set_choices(page, choices);
             }
             (0, BROWSE_APPS) => {
                 let choices = shell::installed_apps()?
@@ -551,7 +337,7 @@ impl Editor {
                         program: Program::App(app.id),
                     })
                     .collect();
-                self.set_choices(hwnd, pick(hwnd, "选择已安装的应用", choices)?);
+                self.set_choices(page, pick(hwnd, "选择已安装的应用", choices)?);
             }
             (0, BROWSE_RUNNING) => {
                 let choices = running::list()
@@ -567,12 +353,12 @@ impl Editor {
                         })
                     })
                     .collect();
-                self.set_choices(hwnd, pick(hwnd, "选择正在运行的窗口", choices)?);
+                self.set_choices(page, pick(hwnd, "选择正在运行的窗口", choices)?);
             }
-            (0, BROWSE_WORKDIR) => browse_path(hwnd, DIRECTORY, shell::Picker::Folder)?,
-            (1, BROWSE_FILE) => browse_path(hwnd, VALUE, shell::Picker::File)?,
-            (1, BROWSE_FOLDER) => browse_path(hwnd, VALUE, shell::Picker::Folder)?,
-            (1, BROWSE_BROWSER) => browse_path(hwnd, EXTRA, shell::Picker::Executable)?,
+            (0, BROWSE_WORKDIR) => browse_path(hwnd, page, DIRECTORY, shell::Picker::Folder)?,
+            (1, BROWSE_FILE) => browse_path(hwnd, page, VALUE, shell::Picker::File)?,
+            (1, BROWSE_FOLDER) => browse_path(hwnd, page, VALUE, shell::Picker::Folder)?,
+            (1, BROWSE_BROWSER) => browse_path(hwnd, page, EXTRA, shell::Picker::Executable)?,
             _ => {}
         }
         Ok(())
@@ -769,6 +555,256 @@ impl Editor {
     }
 }
 
+impl PageView {
+    fn show(&mut self, index: usize) {
+        if !self.initialized {
+            self.populate(index);
+            self.update_visibility(index);
+            self.initialized = true;
+        }
+        unsafe { ShowWindow(self.hwnd, SW_SHOWNA) };
+    }
+
+    fn populate(&mut self, index: usize) {
+        let hwnd = self.hwnd;
+        let mut page = Page {
+            owner: hwnd,
+            conditional: &mut self.conditional,
+            group: 0,
+        };
+        match index {
+            0 => {
+                page.edit(VALUE, "程序或应用 ID", 14, "", false);
+                cue(hwnd, VALUE, "输入程序路径或应用 ID");
+                page.button(BROWSE_FILE, "浏览程序…", (FIELD_X, 36, 59, 17));
+                page.button(BROWSE_APPS, "已安装应用…", (FIELD_X + 65, 36, 65, 17));
+                page.button(BROWSE_RUNNING, "运行中窗口…", (FIELD_X + 136, 36, 69, 17));
+                page.combo(
+                    OPTION,
+                    "已运行时",
+                    59,
+                    ["激活匹配的窗口", "始终启动程序", "向匹配窗口发送唤醒快捷键"],
+                );
+                page.group = 1;
+                page.window_match(80, "自动识别程序");
+                page.group = 0;
+                page.edit(ARGUMENTS, "启动参数", 101, "", false);
+                page.path_field(DIRECTORY, "工作目录", 122, BROWSE_WORKDIR);
+                page.group = 2;
+                page.edit(EXTRA, "唤醒快捷键", 143, "", false);
+                cue(hwnd, EXTRA, "例如 Ctrl+Shift+Space");
+            }
+            1 => {
+                page.combo(OPTION, "打开类型", 14, ["文件或文件夹", "网址"]);
+                page.label(INPUT_LABEL, "路径", 37);
+                page.edit_field(VALUE, (FIELD_X, 37, FIELD_WIDTH, FIELD_HEIGHT), "", false);
+                page.group = 1;
+                page.button(BROWSE_FILE, "浏览文件…", (FIELD_X, 60, 64, 17));
+                page.button(BROWSE_FOLDER, "浏览文件夹…", (FIELD_X + 70, 60, 74, 17));
+                page.group = 2;
+                page.combo(
+                    MATCH,
+                    "浏览器",
+                    60,
+                    ["默认浏览器", "打开秋启前的浏览器", "指定浏览器"],
+                );
+                page.group = 3;
+                page.path_field(EXTRA, "浏览器路径", 83, BROWSE_BROWSER);
+            }
+            2 => {
+                page.edit(VALUE, "按键序列", 14, "", false);
+                cue(hwnd, VALUE, "例如 Ctrl+K, Ctrl+C");
+                page.help("用逗号分隔多组按键。", 34);
+                page.label(0, "录制一组", 56);
+                let hotkey = create(
+                    hwnd,
+                    w!("msctls_hotkey32").as_ptr(),
+                    "",
+                    HOTKEY,
+                    (FIELD_X, 56, 112, FIELD_HEIGHT),
+                    WS_TABSTOP | WS_BORDER,
+                    0,
+                );
+                style::field(hotkey, false);
+                page.add(hotkey);
+                page.window_match(81, "打开秋启前的窗口");
+            }
+            3 => {
+                page.combo(
+                    OPTION,
+                    "功能",
+                    14,
+                    SystemAction::OPTIONS
+                        .iter()
+                        .map(|(_, name)| *name)
+                        .chain(["显示反馈"]),
+                );
+                page.group = 1;
+                page.edit(VALUE, "提示内容", 39, "", true);
+                page.group = 2;
+                page.help("执行前会询问确认。", 39);
+            }
+            4 => {
+                page.combo(
+                    OPTION,
+                    "操作",
+                    14,
+                    WindowAction::OPTIONS.iter().map(|(_, name)| *name),
+                );
+                page.group = 1;
+                page.window_match(38, "打开秋启前的窗口");
+                page.group = 2;
+                page.label(0, "占十分之几", 64);
+                page.edit_field(EXTRA, (FIELD_X, 64, 64, FIELD_HEIGHT), "5", false);
+                page.help("输入 1 到 9。例如 4 表示屏幕宽度的 40%。", 85);
+            }
+            5 => {
+                page.combo(
+                    OPTION,
+                    "复制类型",
+                    14,
+                    CopySource::OPTIONS.map(|(_, label)| label),
+                );
+                page.group = 1;
+                page.edit(VALUE, "复制内容", 39, "", true);
+                page.group = 2;
+                page.help("先在资源管理器中选中文件，再打开秋启。", 39);
+                page.group = 0;
+                page.add(button_with_style(
+                    hwnd,
+                    CHECK,
+                    "复制后显示提示",
+                    (FIELD_X, 127, FIELD_WIDTH, 17),
+                    BS_AUTOCHECKBOX as u32,
+                ));
+                send(control(hwnd, CHECK), BM_SETCHECK, BST_CHECKED as usize, 0);
+            }
+            _ => unreachable!(),
+        }
+        page.group = 0;
+        page.edit(NAME, "项目名称", 164, "", false);
+        cue(hwnd, NAME, "留空自动命名");
+    }
+
+    fn update_visibility(&self, index: usize) {
+        let hwnd = self.hwnd;
+        let option = selection(hwnd, OPTION);
+        let matcher = selection(hwnd, MATCH);
+        let match_value = control(hwnd, MATCH_VALUE);
+        for &(control, group) in &self.conditional {
+            if control == match_value {
+                continue;
+            }
+            let visible = match (index, group) {
+                (0, 1) => option != 1,
+                (0, 2) => option == 2,
+                (1, 1) => option == 0,
+                (1, 2) => option == 1,
+                (1, 3) => option == 1 && matcher == 2,
+                (3, 1) => option == SystemAction::OPTIONS.len(),
+                (3, 2) => SystemAction::OPTIONS
+                    .get(option)
+                    .is_some_and(|&(operation, _)| {
+                        matches!(
+                            operation,
+                            SystemAction::Shutdown
+                                | SystemAction::Restart
+                                | SystemAction::LogOff
+                                | SystemAction::RestartStandard
+                                | SystemAction::RestartAdministrator
+                                | SystemAction::NightDisplay
+                        )
+                    }),
+                (4, 1) => WindowAction::OPTIONS[option].0.has_target(),
+                (4, 2) => WindowAction::OPTIONS[option].0.uses_ratio(),
+                (5, 1) => option == 0,
+                (5, 2) => option >= 2,
+                _ => true,
+            };
+            set_control_visible(control, visible);
+        }
+        if index == 1 {
+            let url = option == 1;
+            set_text(hwnd, INPUT_LABEL, if url { "网址" } else { "路径" });
+            cue(
+                hwnd,
+                VALUE,
+                if url {
+                    "https://example.com"
+                } else {
+                    "输入文件或文件夹路径"
+                },
+            );
+        }
+        if !match_value.is_null() {
+            let combo = control(hwnd, MATCH);
+            let expanded = matcher == 0;
+            let width = if expanded { FIELD_WIDTH } else { MATCH_WIDTH };
+            let bounds = dialog_rect(hwnd, (0, 0, width, MATCH_MENU_HEIGHT));
+            set_control_visible(match_value, has_visible_style(combo) && !expanded);
+            let mut current = RECT::default();
+            unsafe {
+                GetWindowRect(combo, &mut current);
+                if current.right - current.left != bounds.right {
+                    SetWindowPos(
+                        combo,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        bounds.right,
+                        bounds.bottom,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn has_visible_style(hwnd: HWND) -> bool {
+    unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 }
+}
+
+fn set_control_visible(hwnd: HWND, visible: bool) {
+    if has_visible_style(hwnd) != visible {
+        unsafe { ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE }) };
+    }
+}
+
+fn set_tab_stop(tab: HWND, selected: bool) {
+    unsafe {
+        let flags = GetWindowLongPtrW(tab, GWL_STYLE) as u32;
+        let flags = if selected {
+            flags | WS_TABSTOP
+        } else {
+            flags & !WS_TABSTOP
+        };
+        SetWindowLongPtrW(tab, GWL_STYLE, flags as isize);
+        InvalidateRect(tab, std::ptr::null(), 0);
+    }
+}
+
+unsafe extern "system" fn page_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    subclass: usize,
+    dialog: usize,
+) -> LRESULT {
+    match message {
+        WM_COMMAND | WM_MEASUREITEM | WM_DRAWITEM | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT
+        | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
+            return send(dialog as HWND, message, wparam, lparam);
+        }
+        WM_NCDESTROY => unsafe {
+            RemoveWindowSubclass(hwnd, Some(page_proc), subclass);
+        },
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
 fn file_choice(path: PathBuf) -> Choice {
     let name = path.file_stem().map_or_else(
         || actions::path_label(&path),
@@ -821,9 +857,9 @@ fn window_match(hwnd: HWND) -> Result<Option<WindowMatch>> {
     }))
 }
 
-fn browse_path(hwnd: HWND, field: i32, picker: shell::Picker) -> Result<()> {
+fn browse_path(hwnd: HWND, page: HWND, field: i32, picker: shell::Picker) -> Result<()> {
     if let Some(path) = shell::choose_files(hwnd as isize, picker)?.first() {
-        set_text(hwnd, field, &path.to_string_lossy());
+        set_text(page, field, &path.to_string_lossy());
     }
     Ok(())
 }
@@ -835,15 +871,12 @@ fn recorded_shortcut(hwnd: HWND) -> Option<String> {
 
 struct Page<'a> {
     owner: HWND,
-    draft: &'a Draft,
-    controls: &'a mut Vec<HWND>,
     conditional: &'a mut Vec<(HWND, i32)>,
     group: i32,
 }
 
 impl Page<'_> {
     fn add(&mut self, control: HWND) {
-        self.controls.push(control);
         if self.group != 0 {
             self.conditional.push((control, self.group));
         }
@@ -916,11 +949,10 @@ impl Page<'_> {
         } else {
             ES_AUTOHSCROLL
         };
-        let value = self.draft.texts.get(&id).map_or(default, String::as_str);
         let field = create(
             self.owner,
             w!("EDIT").as_ptr(),
-            value,
+            default,
             id,
             bounds,
             WS_TABSTOP | flags as u32,
@@ -973,12 +1005,7 @@ impl Page<'_> {
             let label = desktop::wide(label.as_ref());
             send(combo, CB_ADDSTRING, 0, label.as_ptr() as LPARAM);
         }
-        send(
-            combo,
-            CB_SETCURSEL,
-            self.draft.selections.get(&id).copied().unwrap_or(0),
-            0,
-        );
+        send(combo, CB_SETCURSEL, 0, 0);
         self.add(combo);
     }
 
@@ -1226,7 +1253,7 @@ fn dialog_rect(parent: HWND, bounds: (i16, i16, i16, i16)) -> RECT {
         right: bounds.2.into(),
         bottom: bounds.3.into(),
     };
-    unsafe { MapDialogRect(parent, &mut rect) };
+    unsafe { MapDialogRect(GetAncestor(parent, GA_ROOT), &mut rect) };
     rect
 }
 

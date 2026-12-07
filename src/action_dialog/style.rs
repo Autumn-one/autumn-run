@@ -1,4 +1,7 @@
-use std::ptr::{null, null_mut};
+use std::{
+    cell::{Cell, RefCell},
+    ptr::{null, null_mut},
+};
 
 use windows::core::w;
 use windows_sys::Win32::{
@@ -26,10 +29,16 @@ const ICONS: [&str; TABS.len()] = [
     "\u{ECAA}", "\u{E8B7}", "\u{E765}", "\u{E713}", "\u{E737}", "\u{E8C8}",
 ];
 
+thread_local! {
+    static PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
+    static ICON_FONT: RefCell<Option<IconFont>> = const { RefCell::new(None) };
+}
+
 const fn rgb(hex: u32) -> COLORREF {
     ((hex & 0xff) << 16) | (hex & 0xff00) | ((hex >> 16) & 0xff)
 }
 
+#[derive(Clone, Copy)]
 struct Palette {
     paper: COLORREF,
     rail: COLORREF,
@@ -50,6 +59,16 @@ struct Palette {
 
 impl Palette {
     fn current() -> Self {
+        PALETTE.with(|cache| {
+            cache.get().unwrap_or_else(|| {
+                let palette = Self::from_system();
+                cache.set(Some(palette));
+                palette
+            })
+        })
+    }
+
+    fn from_system() -> Self {
         if high_contrast() {
             let color = |role| unsafe { GetSysColor(role) };
             return Self {
@@ -107,6 +126,7 @@ fn high_contrast() -> bool {
 }
 
 pub(super) fn init_frame(hwnd: HWND) {
+    PALETTE.set(None);
     if high_contrast() {
         return;
     }
@@ -137,6 +157,18 @@ pub(super) fn paint_chrome(
     footer_top: i16,
 ) -> Option<isize> {
     match message {
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            PALETTE.set(None);
+            unsafe {
+                RedrawWindow(
+                    hwnd,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
+            }
+            None
+        }
         WM_ERASEBKGND => {
             let palette = Palette::current();
             let dc = wparam as HDC;
@@ -490,29 +522,50 @@ fn draw_option(item: &DRAWITEMSTRUCT, palette: &Palette) {
     }
 }
 
+struct IconFont {
+    height: i32,
+    handle: HFONT,
+}
+
+impl Drop for IconFont {
+    fn drop(&mut self) {
+        unsafe { DeleteObject(self.handle) };
+    }
+}
+
 fn draw_icon(hwnd: HWND, dc: HDC, rect: RECT, symbol: &str, color: COLORREF) {
-    unsafe {
-        let font = CreateFontW(
-            -scaled(hwnd, 17),
-            0,
-            0,
-            0,
-            FW_NORMAL as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.into(),
-            OUT_DEFAULT_PRECIS.into(),
-            CLIP_DEFAULT_PRECIS.into(),
-            CLEARTYPE_QUALITY.into(),
-            DEFAULT_PITCH.into(),
-            w!("Segoe MDL2 Assets").as_ptr(),
-        );
+    let height = -scaled(hwnd, 17);
+    ICON_FONT.with_borrow_mut(|cache| {
+        if let Some(font) = cache.as_ref().filter(|font| font.height == height) {
+            draw_text(dc, rect, symbol, color, DT_CENTER, font.handle);
+            return;
+        }
+        let font = unsafe {
+            CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                FW_NORMAL as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.into(),
+                OUT_DEFAULT_PRECIS.into(),
+                CLIP_DEFAULT_PRECIS.into(),
+                CLEARTYPE_QUALITY.into(),
+                DEFAULT_PITCH.into(),
+                w!("Segoe MDL2 Assets").as_ptr(),
+            )
+        };
         if !font.is_null() {
             draw_text(dc, rect, symbol, color, DT_CENTER, font);
-            DeleteObject(font);
+            *cache = Some(IconFont {
+                height,
+                handle: font,
+            });
         }
-    }
+    });
 }
 
 fn draw_text(
@@ -593,7 +646,14 @@ pub(super) fn field(hwnd: HWND, edit: bool) {
         );
     }
     unsafe {
-        SetWindowSubclass(hwnd, Some(field_proc), 1, usize::from(edit));
+        let layout = if !edit {
+            0
+        } else if GetWindowLongPtrW(hwnd, GWL_STYLE) as i32 & ES_MULTILINE != 0 {
+            2
+        } else {
+            1
+        };
+        SetWindowSubclass(hwnd, Some(field_proc), 1, layout);
         SetWindowPos(
             hwnd,
             null_mut(),
@@ -612,16 +672,15 @@ unsafe extern "system" fn field_proc(
     wparam: WPARAM,
     lparam: LPARAM,
     subclass: usize,
-    edit: usize,
+    layout: usize,
 ) -> LRESULT {
-    let single_line =
-        edit != 0 && unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as i32 & ES_MULTILINE == 0;
+    let single_line = layout == 1;
     if message == WM_NCDESTROY {
         unsafe { RemoveWindowSubclass(hwnd, Some(field_proc), subclass) };
     }
     let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
     match message {
-        WM_NCCALCSIZE if edit != 0 => {
+        WM_NCCALCSIZE if layout != 0 => {
             // In both forms of WM_NCCALCSIZE, the new client rectangle is first.
             if let Some(rect) = unsafe { (lparam as *mut RECT).as_mut() } {
                 let inset = if single_line { scaled(hwnd, 6) } else { 1 };

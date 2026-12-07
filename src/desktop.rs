@@ -6,6 +6,11 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    sync::{
+        atomic::{AtomicBool, AtomicIsize, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -21,14 +26,20 @@ use windows_sys::{
         System::{
             LibraryLoader::GetModuleHandleW,
             Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
-            Threading::{CreateMutexExW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+            Threading::{
+                CreateMutexExW, GetCurrentThreadId, OpenProcess, PROCESS_SYNCHRONIZE,
+                WaitForSingleObject,
+            },
         },
         UI::{
-            HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+            HiDpi::{
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+                SetThreadDpiAwarenessContext,
+            },
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
-                ReleaseCapture, UnregisterHotKey, VK_ESCAPE, VK_F11, VK_LBUTTON, VK_RBUTTON,
-                VK_XBUTTON1, VK_XBUTTON2,
+                GetAsyncKeyState, IsWindowEnabled, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+                RegisterHotKey, ReleaseCapture, UnregisterHotKey, VK_ESCAPE, VK_F11, VK_LBUTTON,
+                VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
             },
             Shell::*,
             WindowsAndMessaging::*,
@@ -56,10 +67,11 @@ const DISPLAY_TIMER: usize = 1;
 const WAKE_ESCAPE: i32 = 1;
 const WAKE_F11: i32 = 2;
 
+static POPUP: AtomicIsize = AtomicIsize::new(0);
+static MOVING: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     static HOST: Cell<HWND> = const { Cell::new(null_mut()) };
-    static POPUP: Cell<HWND> = const { Cell::new(null_mut()) };
-    static MOVING: Cell<bool> = const { Cell::new(false) };
     static EVENTS: RefCell<Option<Sender<Event>>> = const { RefCell::new(None) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static NIGHT_DISPLAY: Cell<bool> = const { Cell::new(false) };
@@ -105,7 +117,7 @@ impl Drop for Instance {
 
 pub struct Desktop {
     hwnd: HWND,
-    hook: HHOOK,
+    hook: Option<MouseHook>,
 }
 
 impl Desktop {
@@ -140,17 +152,11 @@ impl Desktop {
         if hwnd.is_null() {
             return Err(io::Error::last_os_error()).context("无法创建启动器后台窗口");
         }
-        let mut desktop = Self {
-            hwnd,
-            hook: null_mut(),
-        };
+        let mut desktop = Self { hwnd, hook: None };
         HOST.set(hwnd);
         EVENTS.replace(Some(events));
         TASKBAR_CREATED.set(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
-        desktop.hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0) };
-        if desktop.hook.is_null() {
-            return Err(io::Error::last_os_error()).context("无法监听鼠标中键");
-        }
+        desktop.hook = Some(MouseHook::start(hwnd).context("无法监听鼠标中键")?);
         if !tray_icon(hwnd, NIM_ADD) {
             bail!("无法创建系统托盘图标");
         }
@@ -162,15 +168,61 @@ impl Desktop {
 impl Drop for Desktop {
     fn drop(&mut self) {
         tracing::debug!("unregistering tray icon and mouse hook");
+        if let Some(hook) = self.hook.take() {
+            hook.stop();
+        }
         stop_night_display(self.hwnd);
         HOST.set(null_mut());
         EVENTS.replace(None);
         unsafe {
-            if !self.hook.is_null() {
-                UnhookWindowsHookEx(self.hook);
-            }
             tray_icon(self.hwnd, NIM_DELETE);
             DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+struct MouseHook {
+    thread_id: u32,
+    thread: JoinHandle<()>,
+}
+
+impl MouseHook {
+    fn start(host: HWND) -> Result<Self> {
+        let host = host as isize;
+        let (started, ready) = mpsc::sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("mouse-hook".into())
+            .spawn(move || unsafe {
+                HOST.set(host as HWND);
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                let mut message = MSG::default();
+                // Create the queue before publishing the thread ID so shutdown can always signal it.
+                PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
+                let module = GetModuleHandleW(null());
+                let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0);
+                if hook.is_null() {
+                    let _ = started.send(Err(io::Error::last_os_error()));
+                    return;
+                }
+                if started.send(Ok(GetCurrentThreadId())).is_ok() {
+                    // Windows dispatches low-level input callbacks on this message loop.
+                    while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+                        DispatchMessageW(&message);
+                    }
+                }
+                UnhookWindowsHookEx(hook);
+            })?;
+        let thread_id = ready.recv().context("鼠标监听线程未能启动")??;
+        Ok(Self { thread_id, thread })
+    }
+
+    fn stop(self) {
+        if unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) } != 0
+            || self.thread.is_finished()
+        {
+            let _ = self.thread.join();
+        } else {
+            tracing::warn!(error = %io::Error::last_os_error(), "could not stop mouse hook thread");
         }
     }
 }
@@ -193,11 +245,11 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
                     _ if mouse.mouseData >> 16 == u32::from(XBUTTON1) => VK_XBUTTON1,
                     _ => VK_XBUTTON2,
                 };
-                let popup = POPUP.get();
+                let popup = POPUP.load(Ordering::Relaxed) as HWND;
                 // The hook runs before Windows updates the state of the released button.
-                if !MOVING.get()
+                if !MOVING.load(Ordering::Relaxed)
                     && !popup.is_null()
-                    && unsafe { IsWindowVisible(popup) != 0 }
+                    && unsafe { IsWindowVisible(popup) != 0 && IsWindowEnabled(popup) != 0 }
                     && !mouse_button_held(Some(released))
                 {
                     let mut bounds = RECT::default();
@@ -342,7 +394,7 @@ pub fn configure_popup(hwnd: HWND, elevated: bool) -> Result<()> {
         if SetWindowSubclass(hwnd, Some(popup_proc), 1, 0) == 0 {
             return Err(io::Error::last_os_error()).context("无法监听启动器窗口");
         }
-        POPUP.set(hwnd);
+        POPUP.store(hwnd as isize, Ordering::Relaxed);
         if elevated {
             // Explorer can send legacy file drops across integrity levels.
             for message in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA] {
@@ -380,8 +432,8 @@ unsafe extern "system" fn popup_proc(
         WM_ACTIVATE if wparam as u16 == WA_INACTIVE as u16 && !mouse_button_held(None) => {
             send(Event::FocusLost);
         }
-        WM_ENTERSIZEMOVE => MOVING.set(true),
-        WM_EXITSIZEMOVE => MOVING.set(false),
+        WM_ENTERSIZEMOVE => MOVING.store(true, Ordering::Relaxed),
+        WM_EXITSIZEMOVE => MOVING.store(false, Ordering::Relaxed),
         WM_DROPFILES => {
             let paths = shell::receive_drop(wparam as HDROP);
             if !paths.is_empty() {
@@ -390,7 +442,8 @@ unsafe extern "system" fn popup_proc(
             return 0;
         }
         WM_NCDESTROY => {
-            POPUP.set(null_mut());
+            POPUP.store(0, Ordering::Relaxed);
+            MOVING.store(false, Ordering::Relaxed);
             unsafe { RemoveWindowSubclass(hwnd, Some(popup_proc), id) };
         }
         _ => {}
